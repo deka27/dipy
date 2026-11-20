@@ -21,6 +21,7 @@ python_sources = [
   '__init__.py',
   'test_distances.py',
   'test_fbc.py',
+  'test_glide.py',
   'test_learning.py',
   'test_life.py',
   'test_mesh.py',
