@@ -5,7 +5,7 @@ Interactive Visualization with DIPY Skyline (Python)
 
 This tutorial shows how to use DIPY Skyline programmatically from Python to
 visualize brain images, tractograms, peak directions and ODFs. Skyline is
-DIPY's GPU-based interactive viewer (built on FURY >= 2.1.0) and the successor
+DIPY's GPU-based interactive viewer (built on FURY >= 2.2.0) and the successor
 of Horizon :footcite:p:`Garyfallidis2019`. The ``horizon()`` function is
 deprecated and forwards to Skyline.
 
@@ -25,6 +25,8 @@ Skyline is DIPY's interactive visualization system that allows you to:
 - **Render ODF glyphs from spherical harmonics (SH) coefficients (new
   compared to Horizon)**
 - Display ROIs and brain surfaces (cortical meshes)
+- Draw free-hand ROIs on image slices with the pencil button of the sidebar
+  (hold the left mouse button and release to close the outline)
 - **Keep slices synchronized across images, peaks and ODFs (new compared to
   Horizon)**
 - Save offscreen snapshots of your visualizations
@@ -160,7 +162,6 @@ sft = StatefulTractogram(streamlines, hardi_img, Space.RASMM)
 _skyline = skyline(
     images=[(fa_data, affine, "FA")],
     tractograms=[(sft, "FORCE tractogram")],
-    is_light_version=True,
     is_cluster=True,
     cluster_thr=15.0,
     cluster_size_thr=10,
@@ -231,8 +232,8 @@ _skyline = skyline(
 # ====================
 #
 # Every image, peaks and ODF layer has a **Synchronize Slices** toggle, which
-# is on by default. Moving a slice slider on one synchronized layer moves every
-# other synchronized layer.
+# is on by default. A synchronized layer hides its own slice sliders; the
+# global slice controls move every synchronized layer.
 #
 # Slice positions are exchanged in world coordinates through each layer's
 # affine. FA and ODFs, or images of different resolutions, therefore stay
@@ -241,9 +242,12 @@ _skyline = skyline(
 # - The global slice controls in the sidebar move all synchronized layers at
 #   once. Global axis visibility toggles apply to every slice layer, whether or
 #   not it is synchronized.
-# - Switching synchronization off on one layer freezes it. For example, FA can
-#   stay on one axial slice while the ODFs or peaks are scrubbed through
-#   others.
+# - Switching synchronization off on one layer freezes it and shows its own slice
+#   sliders. For example, FA can stay on one axial slice while the ODFs or peaks
+#   are scrubbed through others.
+# - Clicking a voxel in one image shows the voxel at the same world position,
+#   and its intensity in the active direction, in every other synchronized
+#   image. The readout is empty in an image that does not cover that position.
 #
 # Horizon had no per-layer synchronization.
 

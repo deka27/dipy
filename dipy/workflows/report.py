@@ -8,7 +8,6 @@ every page opens with a double-click, without a web server.
 """
 
 from datetime import datetime
-import glob
 import html
 import importlib
 import json
@@ -17,12 +16,15 @@ import os
 from pathlib import Path
 import re
 import shlex
-import subprocess
 import urllib.parse
 
+from dipy.desktop.constants import SKYLINE_FORMATS
+from dipy.desktop.links import skyline_argument, skyline_url
+from dipy.utils.bibliography import format_references
 from dipy.utils.logging import logger
-from dipy.workflows.cli import cli_flows
+from dipy.workflows.cli import cli_extra_args, cli_flows
 from dipy.workflows.qc import STATUS_LEVELS
+from dipy.workflows.references import pinned_arguments, workflow_citation_keys
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
@@ -686,7 +688,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <div class="qc-dialog" id="qc-dialog">
         <div class="qc-dialog-box">
-            <h2 id="qc-dialog-title">Skyline was not found</h2>
+            <h2 id="qc-dialog-title">Open in Skyline</h2>
             <p id="qc-dialog-msg"></p>
             <code id="qc-dialog-cmd"></code>
             <button class="qc-open" onclick="qcCopy()">Copy command</button>
@@ -711,54 +713,66 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 window.prompt('Copy the command:', text);
             }}
         }}
-        function qcOpen(path, command) {{
-            var notServed =
-                'Skyline can only be launched when this report is served. ' +
-                'Run "dipy_auto <report.html>" and use the button from there, ' +
-                'or run the command below yourself.';
+        function qcLaunchApp(url, command) {{
+            var left = false;
+            var onBlur = function () {{ left = true; }};
+            window.addEventListener('blur', onBlur);
+            var frame = document.createElement('iframe');
+            frame.style.display = 'none';
+            frame.src = url;
+            document.body.appendChild(frame);
+            setTimeout(function () {{
+                document.body.removeChild(frame);
+                window.removeEventListener('blur', onBlur);
+                if (!left) {{
+                    qcDialog(
+                        'If nothing opened, your browser may still be asking ' +
+                        'for permission, or Skyline is not registered on this ' +
+                        'computer. In that case run dipy_auto with ' +
+                        '--register_skyline on a pipeline or on this report, ' +
+                        'or run "dipy_skyline --setup" in a terminal of the ' +
+                        'Python environment where DIPY is installed, then use ' +
+                        'this button again. You can also run the command below ' +
+                        'yourself.',
+                        command
+                    );
+                }}
+            }}, 2000);
+        }}
+        function qcOpen(paths, command, url) {{
             // The server adds this tag to the pages it serves, never to files.
             var token = document.querySelector('meta[name="dipy-qc-token"]');
             if (!token) {{
-                qcDialog(notServed, command);
+                qcLaunchApp(url, command);
                 return;
             }}
+            var body = new URLSearchParams();
+            body.append('token', token.content);
+            paths.forEach(function (p) {{ body.append('path', p); }});
             fetch('/qc-open', {{
                 method: 'POST',
-                body: new URLSearchParams({{path: path, token: token.content}})
+                body: body
             }})
                 .then(function (r) {{
                     if (!r.ok) {{
                         return r.text().then(function (t) {{ qcDialog(t, command); }});
                     }}
                 }})
-                .catch(function () {{ qcDialog(notServed, command); }});
+                .catch(function () {{ qcLaunchApp(url, command); }});
         }}
     </script>
 </body>
 </html>
 """
 
-# Formats the Skyline viewer can load; anything else opens in the browser.
-SKYLINE_FORMATS = (
-    ".nii",
-    ".nii.gz",
-    ".trx",
-    ".trk",
-    ".tck",
-    ".pam5",
-    ".vtk",
-    ".vtp",
-    ".fib",
-    ".dpy",
-    ".nrrd",
-    ".mgh",
-    ".mgz",
-)
-
 
 # =============================================================================
 # Shared building blocks
 # =============================================================================
+
+
+_STAGE_PAGE = re.compile(r"\d{2,}_[A-Za-z0-9_-]+\.html")
+_PIPELINE_PAGE = re.compile(r"(\d{8}_\d{6}_)?pipeline_report\.html")
 
 
 def stage_basename(*, index, stage_name):
@@ -867,43 +881,34 @@ def _format_value(*, value, unit):
     return html.escape(f"{text} {unit}".strip())
 
 
-def skyline_argument(*, path):
-    """Command-line argument that makes Skyline load exactly ``path``.
-
-    Skyline expands its input files as glob patterns, so the characters
-    ``*``, ``?`` and ``[`` of a real file name are escaped.
+def skyline_command(*, paths):
+    """Shell command that opens ``paths`` in Skyline.
 
     Parameters
     ----------
-    path : str
-        File to display.
+    paths : sequence of str or Path
+        Files to display.
 
     Returns
     -------
     str
-        Glob-escaped path.
-    """
-    return glob.escape(str(path))
-
-
-def skyline_command(*, path):
-    """Shell command that opens ``path`` in Skyline.
-
-    Parameters
-    ----------
-    path : str
-        File to display.
-
-    Returns
-    -------
-    str
-        ``dipy_skyline`` followed by the escaped path, quoted for the shell
+        ``dipy_skyline`` followed by the escaped paths, quoted for the shell
         of the current platform so that it can be pasted as is.
+
+    Notes
+    -----
+    On Windows each path is double-quoted, which both ``cmd.exe`` and
+    PowerShell read literally except for ``%``, ``$``, the backtick and the
+    curly double quotes that PowerShell accepts. Those are replaced by the
+    glob wildcard ``?``, which Skyline expands.
     """
-    argument = skyline_argument(path=path)
+    arguments = [skyline_argument(path=path) for path in paths]
     if os.name == "nt":
-        return f"dipy_skyline {subprocess.list2cmdline([argument])}"
-    return f"dipy_skyline {shlex.quote(argument)}"
+        arguments = [re.sub("[%$`\u201c\u201d\u201e]", "?", a) for a in arguments]
+        quoted = [f'"{argument}"' for argument in arguments]
+    else:
+        quoted = [shlex.quote(argument) for argument in arguments]
+    return " ".join(["dipy_skyline", *quoted])
 
 
 def served_root(*, page_dir):
@@ -950,6 +955,42 @@ def skyline_key(*, path, page_dir):
         return path.as_posix()
 
 
+def is_report_page(*, root, page):
+    """Tell whether a file is a page that a pipeline report writes.
+
+    Parameters
+    ----------
+    root : str or Path
+        Directory the report is served from.
+    page : str or Path
+        File to check.
+
+    Returns
+    -------
+    bool
+        True for the ``pipeline_report.html`` of a run, with or without its
+        timestamp prefix, and for ``index.html`` and the stage pages
+        ``NN_stage.html`` in a ``reports`` folder, all at any depth under
+        ``root``, as the runs of a BIDS batch have; False for any other file,
+        such as an HTML file somebody placed in the folder.
+
+    Notes
+    -----
+    The names are not a proof of origin: whoever can write to the folder, or
+    to a ``reports`` folder, can make a page that passes this check.
+    """
+    try:
+        relative = Path(page).resolve().relative_to(Path(root).resolve())
+    except ValueError:
+        return False
+    name = relative.name
+    if _PIPELINE_PAGE.fullmatch(name) is not None:
+        return True
+    if len(relative.parts) < 2 or relative.parts[-2] != "reports":
+        return False
+    return name == "index.html" or _STAGE_PAGE.fullmatch(name) is not None
+
+
 def skyline_files(*, root):
     """Files under ``root`` that the report server may open in Skyline.
 
@@ -961,13 +1002,17 @@ def skyline_files(*, root):
     Returns
     -------
     dict
-        Mapping of :func:`skyline_key` to file path.
+        Mapping of :func:`skyline_key` to file path. A symbolic link that leads
+        out of ``root`` is left out.
     """
     root = Path(root)
+    real_root = root.resolve()
     return {
         path.relative_to(root).as_posix(): path
         for path in root.rglob("*")
-        if path.name.endswith(SKYLINE_FORMATS) and path.is_file()
+        if path.name.endswith(SKYLINE_FORMATS)
+        and path.is_file()
+        and path.resolve().is_relative_to(real_root)
     }
 
 
@@ -996,10 +1041,12 @@ def _output_items(*, outputs, page_dir):
         if key == "out_dir" or not Path(path).exists():
             button = ""
         elif path.endswith(SKYLINE_FORMATS):
-            target = skyline_key(path=path, page_dir=page_dir)
-            command = skyline_command(path=Path(path).absolute())
+            targets = [skyline_key(path=path, page_dir=page_dir)]
+            command = skyline_command(paths=[Path(path).absolute()])
+            url = skyline_url(paths=[path])
             arguments = html.escape(
-                f"{json.dumps(target)}, {json.dumps(command)}", quote=True
+                f"{json.dumps(targets)}, {json.dumps(command)}, {json.dumps(url)}",
+                quote=True,
             )
             button = (
                 f'<button class="qc-open" onclick="qcOpen({arguments})">'
@@ -1007,7 +1054,10 @@ def _output_items(*, outputs, page_dir):
             )
         else:
             href = html.escape(_href(path=path, page_dir=page_dir), quote=True)
-            button = f'<a class="qc-open" href="{href}" target="_blank">Open</a>'
+            button = (
+                f'<a class="qc-open" href="{href}" target="_blank" '
+                'rel="noopener">Open</a>'
+            )
         items += (
             f'<div class="output-item"><strong>{html.escape(key)}</strong>'
             f"<code>{html.escape(path)}</code>{button}</div>"
@@ -1506,22 +1556,33 @@ def generate_methods_section(*, records, pipeline_name):
         HTML fragment.
     """
     descriptions = []
+    keys = set()
     for record in records:
         cli_name = record.get("cli")
         if cli_name not in cli_flows:
             continue
         module_name, class_name = cli_flows[cli_name]
         try:
-            doc = getattr(importlib.import_module(module_name), class_name).__doc__
-            first_line = doc.strip().split("\n")[0] if doc else cli_name
+            flow = getattr(importlib.import_module(module_name), class_name)
+            first_line = (
+                flow.__doc__.strip().split("\n")[0] if flow.__doc__ else cli_name
+            )
         except Exception:
             first_line = cli_name
+        else:
+            keys |= workflow_citation_keys(
+                flow, pinned=pinned_arguments(cli_extra_args.get(cli_name))
+            )
         descriptions.append(
             f"<li><strong>{html.escape(record['name'])}</strong>: "
             f"{html.escape(first_line)} ({html.escape(cli_name)})</li>"
         )
 
     steps = "<ol>" + "\n".join(descriptions) + "</ol>" if descriptions else ""
+    references = "\n".join(
+        f'<div class="citation">{html.escape(citation)}</div>'
+        for citation in format_references(keys)
+    )
     return f"""
     <section id="methods">
         <h1>Methods</h1>
@@ -1539,6 +1600,7 @@ van der Walt S, Descoteaux M, Nimmo-Smith I, and Dipy Contributors (2014).
 DIPY, a library for the analysis of diffusion MRI data.
 Frontiers in Neuroinformatics, vol.8, no.8.
 https://doi.org/10.3389/fninf.2014.00008</div>
+            {references}
         </div>
     </section>
     """

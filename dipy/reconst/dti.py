@@ -9,6 +9,7 @@ import warnings
 import numpy as np
 import scipy.optimize as opt
 
+from dipy.accel.parallel import paramap
 from dipy.core.geometry import vector_norm
 from dipy.core.gradients import gradient_table
 from dipy.core.onetime import auto_attr
@@ -20,7 +21,6 @@ from dipy.reconst.weights_method import (
     weights_method_wls_m_est,
 )
 from dipy.utils.deprecator import warning_for_keywords
-from dipy.utils.parallel import paramap
 
 
 def lower_triangular_to_cholesky(tensor_elements):
@@ -119,23 +119,27 @@ def _roll_evals(evals, *, axis=-1):
     Parameters
     ----------
     evals : array-like
-        Eigenvalues of a diffusion tensor. shape should be (...,3).
+        Eigenvalues of a diffusion tensor. The axis given by `axis` should
+        have length 3.
 
     axis : int, optional
-        The axis of the array which contains the 3 eigenvals. Default: -1
+        The axis of the array which contains the 3 eigenvals.
 
     Returns
     -------
-    evals : array-like
+    evals : ndarray
         Eigenvalues of a diffusion tensor, rolled so that the 3 eigenvals are
-        the last axis.
+        the first axis.
 
     """
-    if evals.shape[-1] != 3:
-        msg = f"Expecting 3 eigenvalues, got {evals.shape[-1]}"
-        raise ValueError(msg)
+    evals = np.asanyarray(evals)
+    if evals.ndim == 0:
+        raise ValueError("evals must have at least one dimension")
 
-    evals = np.rollaxis(evals, axis)
+    evals = np.moveaxis(evals, axis, 0)
+    if evals.shape[0] != 3:
+        msg = f"Expecting 3 eigenvalues, got {evals.shape[0]}"
+        raise ValueError(msg)
 
     return evals
 
@@ -236,7 +240,7 @@ def geodesic_anisotropy(evals, *, axis=-1):
     log1 = np.zeros(ev1.shape)
     log2 = np.zeros(ev1.shape)
     log3 = np.zeros(ev1.shape)
-    idx = np.nonzero(ev1)
+    idx = np.asarray(np.ma.filled(ev1 != 0, False), dtype=bool)
 
     # this is the definition in :footcite:p:`Batchelor2005`
     detD = np.power(ev1 * ev2 * ev3, 1 / 3.0)
@@ -547,6 +551,9 @@ def mode(q_form):
 
     See :footcite:p:`Ennis2006` for further details about the method.
 
+    Mode is the third orthogonal moment of the eigenvalue distribution
+    :footcite:p:`Chad2021`.
+
     Parameters
     ----------
     q_form : ndarray
@@ -591,6 +598,51 @@ def mode(q_form):
     mode[nonzero] = mode_nonzero
 
     return mode
+
+
+def norm_anisotropy(q_form):
+    r"""
+    Norm of anisotropy (NA) of a diffusion tensor.
+
+    NA is the second orthogonal moment of the eigenvalue distribution. See
+    :footcite:p:`Ennis2006` and :footcite:p:`Chad2021` for further details.
+
+    Parameters
+    ----------
+    q_form : ndarray
+        The quadratic form of a tensor, or an array with quadratic forms of
+        tensors. Should be of shape (x, y, z, 3, 3) or (n, 3, 3) or (3, 3).
+
+    Returns
+    -------
+    na : array
+        Calculated norm of anisotropy in each spatial coordinate.
+
+    Notes
+    -----
+    Quote from :footcite:t:`Chad2021`:
+    "... NA is a shape measure directly based on the variance of the
+    eigenvalues and thus irrespective of alteration in MD. Degeneration of
+    primarily single-tract regions would manifest as decreased NA, whereas
+    selective degeneration of secondary crossing tracts would manifest as
+    increased NA."
+
+    NA is computed as (equation 6 in :footcite:p:`Chad2021`):
+
+    .. math::
+
+        NA = \lVert \widetilde{D} \rVert
+            = \sqrt{(\lambda_1-MD)^2 + (\lambda_2-MD)^2 + (\lambda_3-MD)^2}
+
+    Where :math:`\widetilde{D}` is the deviatoric part of the tensor quadratic form.
+
+    References
+    ----------
+    .. footbibliography::
+    """
+
+    A_squiggle = deviatoric(q_form)
+    return norm(A_squiggle)
 
 
 @warning_for_keywords()
@@ -1042,6 +1094,13 @@ class TensorFit:
         return mode(self.quadratic_form)
 
     @auto_attr
+    def na(self):
+        """
+        Norm of anisotropy (NA) calculated from the tensor quadratic form.
+        """
+        return norm_anisotropy(self.quadratic_form)
+
+    @auto_attr
     def md(self):
         r"""
         Mean diffusivity (MD) calculated from cached eigenvalues.
@@ -1240,7 +1299,7 @@ class TensorFit:
             evals = self.evals
             evecs = self.evecs
         lower = 4 * np.pi * np.sqrt(np.prod(evals, -1))
-        projection = np.dot(sphere.vertices, evecs)
+        projection = np.tensordot(sphere.vertices, evecs, axes=(-1, -2))
         projection /= np.sqrt(evals)
         result = ((vector_norm(projection) ** -3) / lower).T
         if len(self.evals.shape) > 1:

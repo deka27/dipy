@@ -47,7 +47,57 @@ opens its own controls and can be removed from the scene.
 You can also start with an empty window and load everything from the menu,
 which opens automatically. ::
 
-  dipy_skyline run
+  dipy_skyline
+
+``dipy_skyline run`` does the same.
+
+You can also drag files from the file manager and drop them on the Skyline
+window. Files Skyline cannot open, including those with an upper-case extension
+such as ``FA.NII.GZ``, are skipped and a dialog lists them.
+
+
+-----------------------------------------
+Open Skyline from the desktop and reports
+-----------------------------------------
+
+Run this once, in the Python environment where DIPY is installed. ::
+
+  dipy_skyline --setup
+
+It installs the visualization packages that are missing from that environment,
+after asking for confirmation, and registers Skyline as an application of your
+user account: a *DIPY SKYLINE* icon in the Start menu or application menu and on
+the desktop, an *Open with* entry for Skyline files and the ``dipy-skyline://``
+links that the HTML reports of ``dipy_auto`` use for their *Open in Skyline*
+buttons. Those buttons then work even when a report is opened by double-click.
+
+The icon is downloaded to the ``.dipy-skyline`` folder of your home directory
+with the other Skyline assets, and the log of the application is written to
+``.dipy-skyline/skyline_app.log``.
+
+Several files can be opened at once, by selecting them in the file manager and
+using *Open with*, with a ``dipy-skyline://`` link that names up to 64 files,
+or from Python with ``dipy.desktop.environment.open_in_skyline``. Launches that
+start together merge into one. When Skyline windows are already open, a dialog
+asks whether the files open in the window you used last, which comes to the
+front, or in a new window; otherwise a new window opens. A window is titled
+with the names of the files it displays.
+
+``dipy_auto --register_skyline`` registers Skyline without asking anything when
+it runs a pipeline or serves a report. It keeps an existing registration of any
+environment as long as its interpreter still exists, finds DIPY, and was made
+by a version of DIPY that registers the same way, and replaces a missing,
+broken or outdated one with a registration for its own environment.
+Without the flag, ``dipy_auto`` never changes the registration; the missing
+visualization packages are only reported, and ``dipy_skyline --setup`` installs
+them.
+
+Only one environment can own the registration, and the last ``--setup`` wins.
+A ``--setup`` that fails leaves the previous registration in place.
+To use the Skyline of another environment, run ``dipy_skyline --setup`` there.
+To remove the registration from any environment, run ::
+
+  dipy_skyline --remove_setup
 
 
 -------------------------
@@ -82,7 +132,8 @@ Skyline reads ``.nii`` and ``.nii.gz`` images. Each image has these controls:
 
 * *Synchronize Slices* links the image to the Global Slices.
 * *Opacity* and the *Slice* sliders for the X, Y and Z planes, each with a
-  visibility toggle.
+  visibility toggle. The *Slice* sliders appear only while *Synchronize Slices*
+  is off.
 * *Intensities* sets the displayed intensity range by percentiles.
 * *Colormap* picks one of Gray, Inferno, Magma, Plasma, Viridis, Cool, Hot,
   Bone, Copper, Pink, Spring, Summer, Autumn, Winter, Jet, Cividis, Distinct
@@ -218,10 +269,10 @@ color, or three numbers between 0 and 1 for a single RGB color. ::
 
 The color picker in the tractogram controls changes the color afterwards.
 
-**Lines or tubes.** Streamlines are drawn as tubes by default. For large
-tractograms, ``--performance_version`` draws them as lines, which is much
-faster. The *Line Type* switch in the tractogram controls changes this at
-any time, and *Opacity* and *Thickness* adjust the lines.
+**Lines or tubes.** Streamlines are drawn as lines by default, which stays
+fast even for large tractograms. ``--streamlines_as_tubes`` draws them as
+tubes instead. The *Line Type* switch in the tractogram controls changes this
+at any time, and *Opacity* and *Thickness* adjust the lines.
 
 **Tractograms with anatomy.** The atlas is in MNI space, so it lines up with
 the MNI template. ::
@@ -251,26 +302,27 @@ A ``.pam5`` file given as an input file is shown as peaks. ::
 
   dipy_skyline recons_csd_output/peaks.pam5
 
-To show its ODF glyphs, pass the same file to ``--odfs``. Use ``run`` as the
-input file when you only load files through options. ::
+To show its ODF glyphs, pass the same file to ``--odfs``, without any input
+file. ::
 
-  dipy_skyline run --odfs recons_csd_output/peaks.pam5
+  dipy_skyline --odfs recons_csd_output/peaks.pam5
 
 Peaks and ODFs can also come from NIfTI files. ``--peaks`` accepts volumes of
 shape (X, Y, Z, 3*N) or (X, Y, Z, N, 3), and ``--odfs`` accepts 4D volumes of
 SH coefficients, such as the ``peaks_dirs.nii.gz`` and ``shm.nii.gz`` files
 that ``dipy_fit_csd --extract_pam_values`` writes. ::
 
-  dipy_skyline run --peaks recons_csd_output/peaks_dirs.nii.gz --odfs recons_csd_output/shm.nii.gz
+  dipy_skyline --peaks recons_csd_output/peaks_dirs.nii.gz --odfs recons_csd_output/shm.nii.gz
 
 ``--sh_basis`` declares the SH convention of the ODF files:
 ``descoteaux07`` (the default, current DIPY), ``descoteaux07_legacy`` (older
 DIPY), ``tournier07`` (MRtrix 0.2) or ``tournier19`` (MRtrix3). ::
 
-  dipy_skyline run --odfs wm_fod.nii.gz --sh_basis tournier19
+  dipy_skyline --odfs wm_fod.nii.gz --sh_basis tournier19
 
 Peaks and ODFs have *Synchronize Slices*, *Scale*, *Opacity* and *Slice*
-controls, so you can step through them together with an image such as FA.
+controls (*Slice* appears only while *Synchronize Slices* is off), so you can
+step through them together with an image such as FA.
 
 
 -----------------------

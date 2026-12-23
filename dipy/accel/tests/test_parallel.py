@@ -1,8 +1,8 @@
 import numpy as np
 import numpy.testing as npt
 
-import dipy.utils.parallel as para
-from dipy.utils.parallel import _available_ram, auto_ray_chunk_size
+import dipy.accel.parallel as para
+from dipy.accel.parallel import auto_ray_chunk_size, available_ram
 
 
 def power_it(num, n=2):
@@ -65,7 +65,7 @@ def test_paramap_sequence_kwargs():
 
 
 def test_available_ram():
-    ram = _available_ram()
+    ram = available_ram()
     assert isinstance(ram, int)
     assert ram > 0
     # Sanity: at least 64 MB, at most 64 TiB
@@ -80,7 +80,7 @@ def test_auto_ray_chunk_size_returns_positive_int():
 
 def test_auto_ray_chunk_size_efficiency_floor():
     # Even with zero RAM budget the result must not fall below N_min
-    from dipy.utils.parallel import _RAY_TASK_OVERHEAD_MS, _RAY_T_VOXEL_MS
+    from dipy.accel.parallel import _RAY_TASK_OVERHEAD_MS, _RAY_T_VOXEL_MS
 
     n_min = int(_RAY_TASK_OVERHEAD_MS / (0.10 * _RAY_T_VOXEL_MS))
     chunk = auto_ray_chunk_size(
@@ -120,7 +120,7 @@ def test_auto_ray_chunk_size_memory_scales_with_ram():
 
 def test_auto_ray_chunk_size_negative_n_jobs():
     # n_jobs=-1 must behave the same as the resolved worker count
-    from dipy.utils.multiproc import determine_num_processes
+    from dipy.accel.multiproc import determine_num_processes
 
     n_vox = 100_000
     resolved_jobs = determine_num_processes(-1)
@@ -149,3 +149,38 @@ def test_auto_ray_chunk_size_more_jobs_smaller_chunks():
     chunk_few = auto_ray_chunk_size(n_jobs=2, n_gradients=160, n_vox=n_vox)
     chunk_many = auto_ray_chunk_size(n_jobs=32, n_gradients=160, n_vox=n_vox)
     assert chunk_few >= chunk_many
+
+
+def test_threadpool_controller():
+    controller = para.threadpool_controller()
+    assert controller is para.threadpool_controller()
+    with controller.limit(limits=1, user_api="blas"):
+        for lib in controller.select(user_api="blas").lib_controllers:
+            assert lib.num_threads == 1
+
+
+def test_blas_single_thread():
+    from concurrent.futures import ThreadPoolExecutor
+
+    controller = para.threadpool_controller()
+    before = [
+        lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
+    ]
+
+    with para.blas_single_thread():
+        for lib in controller.select(user_api="blas").lib_controllers:
+            assert lib.num_threads == 1
+
+    def worker(_):
+        with para.blas_single_thread(), para.blas_single_thread():
+            for lib in controller.select(user_api="blas").lib_controllers:
+                assert lib.num_threads == 1
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(worker, range(8)))
+
+    after = [
+        lib.num_threads for lib in controller.select(user_api="blas").lib_controllers
+    ]
+    assert after == before

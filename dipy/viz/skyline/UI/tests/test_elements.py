@@ -10,9 +10,9 @@ import pytest
 
 from dipy.utils.optpkg import optional_package
 
-_, has_fury, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.1.0", allow_module_level=True)
+    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from dipy.viz.skyline.UI import elements
     from dipy.viz.skyline.UI.elements import (
@@ -816,3 +816,32 @@ def test_confirmation_dialog_accepts_custom_button_labels(ui):
     )
 
     assert state == "already_open"
+
+
+@requires_imgui
+def test_confirmation_dialog_without_cancel_centers_the_okay_button(ui):
+    from imgui_bundle import imgui
+
+    title = "Confirm##single"
+
+    def dialog():
+        return open_confirmation_dialog(title, "Sure?", cancel_text=None)
+
+    def probe():
+        dialog()
+        popup = imgui.internal.find_window_by_name(title)
+        padding = imgui.get_style().window_padding.y
+        return (
+            popup.pos.x + popup.size.x / 2,
+            popup.pos.y + popup.size.y - padding - imgui.get_frame_height() / 2,
+        )
+
+    ui.draw(lambda: imgui.open_popup(title))
+    for _ in range(3):
+        ui.draw(dialog)
+    position = ui.draw(probe)
+    for _ in range(3):
+        ui.draw(dialog, mouse=position)
+    ui.draw(dialog, mouse=position, press=True)
+
+    assert ui.draw(dialog, mouse=position) == "okay"

@@ -9,6 +9,10 @@ import time
 
 import numpy as np
 
+from dipy.desktop.constants import MAX_FILES
+from dipy.desktop.dialogs import window_title
+from dipy.desktop.ipc import WindowServer
+from dipy.desktop.links import checked_file
 from dipy.io.utils import split_filename_extension
 from dipy.utils.logging import logger
 from dipy.utils.optpkg import optional_package
@@ -19,24 +23,28 @@ from dipy.viz.skyline.compute import process_async_callbacks, run_async
 from dipy.viz.skyline.io import _valid_shm_coeffs, _validate_sh_basis, load_files
 
 fury_trip_msg = (
-    "Skyline requires Fury version 2.1.0 or higher."
+    "Skyline requires Fury version 2.2.0 or higher."
     " Please upgrade Fury by `pip install -U fury` to use Skyline."
 )
 fury, has_fury_v2, _ = optional_package(
     "fury",
-    min_version="2.1.0",
+    min_version="2.2.0",
     trip_msg=fury_trip_msg,
 )
 if has_fury_v2:
-    from fury.actor import Actor, show_slices
+    from fury.actor import Actor, line, show_slices
     from fury.colormap import distinguishable_colormap
     from fury.io import load_image_as_wgpu_texture_view
+    from fury.lib import loop
     from fury.window import update_camera
 
     from dipy.viz.skyline.render.image import Image3D, create_image_visualization
     from dipy.viz.skyline.render.peak import Peak3D, create_peak_visualization
     from dipy.viz.skyline.render.renderer import (
         create_window,
+        focus_window,
+        is_window_focused,
+        set_drop_callback,
         slice_slider_bounds,
         slice_slider_values_from_state,
         slice_state_from_slider_values,
@@ -50,6 +58,8 @@ if has_fury_v2:
         create_streamline_visualization,
     )
     from dipy.viz.skyline.render.surface import Surface, create_surface_visualization
+
+_WINDOW_POLL_SECONDS = 0.25
 
 
 class Skyline:
@@ -102,9 +112,9 @@ class Skyline:
         Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -174,7 +184,7 @@ class Skyline:
         sh_coeffs=None,
         sh_basis="descoteaux07",
         is_cluster=False,
-        is_light_version=False,
+        streamlines_as_tubes=False,
         glass_brain=False,
         bg_color=None,
         tract_colors=None,
@@ -241,9 +251,9 @@ class Skyline:
             Unsupported values are logged and use latest Descoteaux07.
         is_cluster : bool, optional
             Whether to cluster the tractograms.
-        is_light_version : bool, optional
-            Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-            which improves performance for large tractograms.
+        streamlines_as_tubes : bool, optional
+            Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+            Lines are the default because tubes can be slow for large tractograms.
         glass_brain : bool, optional
             Whether to render surfaces black with the ``"basic"`` material at
             25% opacity and default the background to white.
@@ -317,9 +327,14 @@ class Skyline:
         self._cluster_length_thr = cluster_length_thr
         self._buan_pvals = buan_pvals
         self._sh_basis = sh_basis
+        self._window_server = None
+        self._pending_open_paths = []
+        self._shown_files = []
         previous_fury_offscreen = os.environ.get("FURY_OFFSCREEN")
         try:
             if self._visualizer_type != "stealth":
+                if self._visualizer_type == "standalone":
+                    self._window_server = WindowServer.start()
                 self.window = create_window(
                     visualizer_type=self._visualizer_type,
                     size=self.size,
@@ -343,6 +358,7 @@ class Skyline:
                 self.window = create_window(
                     visualizer_type=self._visualizer_type, size=self.size, title=title
                 )
+            self.window.renderer.add_event_handler(self._end_roi_stroke, "pointer_up")
             if bg_color is None:
                 bg_color = (1, 1, 1) if glass_brain else (0.1, 0.1, 0.1)
             self._bg_color = bg_color
@@ -370,7 +386,7 @@ class Skyline:
             self._pending_sync_requests = []
             self._pending_scene_ops = []
             self._is_cluster = is_cluster
-            self._is_light_version = is_light_version
+            self._streamlines_as_tubes = streamlines_as_tubes
             self._glass_brain = glass_brain
             self._tractogram_help = False
             self.window.renderer.add_event_handler(self.handle_key_events, "key_down")
@@ -378,6 +394,9 @@ class Skyline:
             self._color_gen = distinguishable_colormap()
             self.active_image = None
             self._slice_focus_viz = None
+            self.roi_drawing = False
+            self._roi_preview = None
+            self._drawn_roi_count = 0
 
             if self._visualizer_type != "stealth":
                 gpu_texture = load_image_as_wgpu_texture_view(
@@ -396,8 +415,12 @@ class Skyline:
                     slice_controls_callback=self._get_global_slice_controls,
                     slice_position_callback=self._set_global_slice_position,
                     slice_visibility_callback=self._set_global_slice_visibility,
+                    draw_roi_callback=self.set_roi_drawing,
                 )
                 self.window._imgui.set_gui(self.draw_ui)
+                if self._visualizer_type == "standalone":
+                    set_drop_callback(self.window, self.handle_drop)
+                    loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
             else:
                 self.UI_window = None
 
@@ -434,6 +457,14 @@ class Skyline:
             self._direct_load = False
             self.window.start()
         finally:
+            if self._window_server is not None:
+                self._window_server.close()
+                self._pending_open_paths.extend(self._window_server.receive())
+            if self._pending_open_paths:
+                logger.warning(
+                    "Skyline closed before opening: "
+                    f"{', '.join(self._pending_open_paths)}"
+                )
             if previous_fury_offscreen is None:
                 os.environ.pop("FURY_OFFSCREEN", None)
             else:
@@ -461,8 +492,13 @@ class Skyline:
         """
         all_actors = [v.actor for v in self.visualizations]
 
+        strokes = self.window._strokes
         for actor in list(self.window.screens[0].scene.main_scene.children):
-            if not isinstance(actor, Actor):
+            if (
+                not isinstance(actor, Actor)
+                or actor is self._roi_preview
+                or actor in strokes
+            ):
                 continue
             if not any(a == actor for a in all_actors):
                 self.window.screens[0].scene.main_scene.remove(actor)
@@ -539,6 +575,83 @@ class Skyline:
             self.window.screens[0].scene.remove(self._tractogram_help)
             self._tractogram_help = False
 
+    def _poll_window_server(self):
+        """Keep a standalone window up to date and receive files from launches.
+
+        Runs on the render loop every ``_WINDOW_POLL_SECONDS`` and reschedules
+        itself. When the displayed files change, the window title follows.
+        While the window has the focus it counts as the one used last, which
+        is where launches open their files. Files that arrive are queued and
+        the window comes to the front. Once the window is closed it stops the
+        server, so that later requests fail and the launcher opens a new
+        window instead. Without a server, only the title is kept up to date.
+        """
+        server = self._window_server
+        if self.window.window.get_closed():
+            if server is not None:
+                server.close()
+            return
+        if server is not None:
+            if is_window_focused(self.window):
+                server.touch()
+            paths = server.receive()
+            if paths:
+                self._pending_open_paths.extend(
+                    path for path in paths if path not in self._pending_open_paths
+                )
+                focus_window(self.window)
+        names = [visualization.name for visualization in self.visualizations]
+        if names != self._shown_files:
+            self._shown_files = names
+            self.window.window.set_title(window_title(names))
+        loop.call_later(_WINDOW_POLL_SECONDS, self._poll_window_server)
+
+    def handle_drop(self, paths):
+        """Queue the files dropped on the window for loading.
+
+        Files that Skyline cannot open are skipped, logged and, when the UI
+        exists, listed in a dialog. The others load once loading is idle, like
+        the files received from other launches. At most ``MAX_FILES`` files
+        wait in the queue; the rest are ignored.
+
+        Parameters
+        ----------
+        paths : list of str
+            Paths of the dropped files and folders.
+        """
+        errors = []
+        ignored = 0
+        for text in paths:
+            try:
+                path = str(checked_file(text))
+            except ValueError as err:
+                errors.append(str(err))
+                continue
+            if path in self._pending_open_paths:
+                continue
+            if len(self._pending_open_paths) >= MAX_FILES:
+                ignored += 1
+            else:
+                self._pending_open_paths.append(path)
+        if ignored:
+            errors.append(
+                f"Skyline opens at most {MAX_FILES} files at a time; {ignored} ignored."
+            )
+        for error in errors:
+            logger.warning(error)
+        if errors and self.UI_window is not None:
+            self.UI_window.show_error(errors)
+
+    def _open_pending_files(self):
+        """Load the files received from other launches once loading is idle.
+
+        A batch in progress owns the loading counters, so the received files
+        wait until it finishes.
+        """
+        if self._pending_open_paths and self._loading_total == 0:
+            paths, self._pending_open_paths = self._pending_open_paths, []
+            self._append_visualization(filenames=paths)
+
     def draw_ui(self):
         """Draw the ImGui overlay for a single frame.
 
@@ -548,12 +661,14 @@ class Skyline:
         pending background color change and refreshing if required.
         """
         process_async_callbacks()
+        self._open_pending_files()
         self._is_drawing_ui = True
         try:
-            if len(self.visualizations) == 0 and self._loading_total == 0:
-                self.UI_window.request_file_dialog = True
-            else:
-                self.UI_window.request_file_dialog = False
+            self.UI_window.request_file_dialog = (
+                len(self.visualizations) == 0
+                and self._loading_total == 0
+                and not self._pending_open_paths
+            )
             self.UI_window.render()
         finally:
             self._is_drawing_ui = False
@@ -918,8 +1033,7 @@ class Skyline:
             ):
                 update_camera(
                     self.window.screens[0].camera,
-                    None,
-                    self.window.screens[0].scene,
+                    target=self.window.screens[0].scene,
                 )
 
         if (
@@ -1013,8 +1127,107 @@ class Skyline:
         else:
             raise TypeError("Unsupported visualization type")
         viz._scene_op_callback = self.enqueue_scene_op
+        if self.roi_drawing and isinstance(viz, Image3D):
+            viz.start_roi_drawing(self._show_roi_preview, self._add_drawn_roi)
         if self.UI_window is not None:
             self.UI_window.add(viz_id, viz.renderer, viz_type=viz.viz_type)
+
+    def set_roi_drawing(self, active):
+        """Turn free-hand ROI drawing on the loaded images on or off.
+
+        While on, fury's drawing mode shows the pencil and pauses the camera
+        controller, and a left-button stroke on an image slice adds an
+        ``ROI3D`` of the closed stroke. It stays off while no image is loaded.
+
+        Parameters
+        ----------
+        active : bool
+            Whether to draw.
+        """
+        self.roi_drawing = bool(active) and bool(self._image_visualizations)
+        self.enqueue_scene_op(self._sync_fury_drawing)
+        for image in self._image_visualizations:
+            if self.roi_drawing:
+                image.start_roi_drawing(self._show_roi_preview, self._add_drawn_roi)
+            else:
+                image.stop_roi_drawing()
+        if not self.roi_drawing:
+            self.enqueue_scene_op(self._show_roi_preview, None)
+        if self.UI_window is not None:
+            self.UI_window.roi_drawing = self.roi_drawing
+
+    def _sync_fury_drawing(self):
+        """Match fury's drawing mode, which shows the pencil, to ``roi_drawing``."""
+        if self.roi_drawing:
+            self.window.enable_drawing(color=(1, 1, 0))
+        else:
+            self.window.disable_drawing()
+
+    def _end_roi_stroke(self, event):
+        """Close the stroke on every image and remove the line fury drew for it.
+
+        Runs on every pointer release, so a stroke released off its slice ends
+        too and one that started off the images leaves no line behind.
+
+        Parameters
+        ----------
+        event : PointerEvent
+            Pointer release on the canvas.
+        """
+        for image in self._image_visualizations:
+            image.finish_roi_stroke()
+        if self.roi_drawing:
+            self.window.clear_drawing()
+
+    def _show_roi_preview(self, segment):
+        """Show the segment that would close the stroke, or clear it.
+
+        Fury's drawing mode already draws the stroke itself.
+
+        Parameters
+        ----------
+        segment : ndarray, shape (2, 3) or None
+            World points from the last stroke point back to the first; None
+            clears the preview.
+        """
+        scene = self.window.screens[0].scene.main_scene
+        if self._roi_preview is not None:
+            scene.remove(self._roi_preview)
+            self._roi_preview = None
+        if segment is not None:
+            self._roi_preview = line([segment], colors=(1, 1, 0.6))
+            self._roi_preview.material.dash_pattern = (1, 2)
+            self._roi_preview.material.depth_test = False
+            self._roi_preview.render_order = 1
+            # fury.actor.line anchors the actor at its first point, which would
+            # shift these already-absolute vertices.
+            self._roi_preview.local.position = (0, 0, 0)
+            scene.add(self._roi_preview)
+        self.request_refresh()
+
+    def _add_drawn_roi(self, image, mask, outline):
+        """Add a finished stroke as an ROI on the image it was drawn on.
+
+        Parameters
+        ----------
+        image : Image3D
+            Image whose slice was drawn on.
+        mask : ndarray
+            Binary ROI volume on the grid of ``image``.
+        outline : ndarray, shape (N, 3)
+            World polygon of the stroke.
+        """
+        roi = ROI3D(
+            f"drawn_roi_{self._drawn_roi_count}",
+            mask,
+            affine=image.affine,
+            color=next(self._color_gen),
+            render_callback=self.request_refresh,
+            outline=outline,
+        )
+        self._drawn_roi_count += 1
+        self._add_visualization(roi)
+        self.request_refresh()
 
     def _load_visualiations(
         self,
@@ -1071,6 +1284,7 @@ class Skyline:
                 idx,
                 render_callback=self.request_refresh,
                 sync_callabck=self._synchronize_visualizations,
+                pick_callback=self._synchronize_picked_voxel,
                 rgb=self._rgb,
             )
             self._add_visualization(image3d)
@@ -1079,7 +1293,6 @@ class Skyline:
                 input,
                 idx,
                 render_callback=self.request_refresh,
-                sync_callabck=self._synchronize_visualizations,
             )
             self._add_visualization(peak3d)
         for idx, input in enumerate(rois or []):
@@ -1120,7 +1333,7 @@ class Skyline:
                 idx,
                 is_cluster=is_cluster if is_cluster is not None else self._is_cluster,
                 thr=self._cluster_thr,
-                line_type="Line" if self._is_light_version else "Tube",
+                line_type="Tube" if self._streamlines_as_tubes else "Line",
                 render_callback=self.request_refresh,
                 colormap=self._color_gen,
                 tract_colors=self._tract_colors,
@@ -1152,7 +1365,6 @@ class Skyline:
                 scale=1.0,
                 l_max=8,
                 basis_type=self._sh_basis,
-                sync_callback=self._synchronize_visualizations,
             )
             self._add_visualization(sh3d)
 
@@ -1272,6 +1484,8 @@ class Skyline:
         """
         if isinstance(viz, Image3D):
             self._image_visualizations.remove(viz)
+            if not self._image_visualizations:
+                self.set_roi_drawing(False)
             if viz is self.active_image:
                 self.active_image = (
                     self._image_visualizations[-1]
@@ -1375,6 +1589,21 @@ class Skyline:
             return
         self._synchronize_visualizations_from_source(source_viz, new_state)
         self.active_image and self._arrange_image_actors()
+
+    def _synchronize_picked_voxel(self, source_viz, world_point):
+        """Show a voxel picked in ``source_viz`` in every other image.
+
+        Parameters
+        ----------
+        source_viz : Image3D
+            Image the voxel was picked in.
+        world_point : array-like
+            Picked point in world coordinates.
+        """
+        for image in self._image_visualizations:
+            if image is not source_viz:
+                image.update_pick(world_point)
+        self.request_refresh()
 
     def _update_background_color(self, new_color):
         """Apply or defer a background color change from the UI.
@@ -1514,7 +1743,7 @@ def skyline_from_files(
     shm_coeffs=None,
     sh_basis="descoteaux07",
     is_cluster=False,
-    is_light_version=False,
+    streamlines_as_tubes=False,
     glass_brain=False,
     bg_color=None,
     tract_colors=None,
@@ -1564,9 +1793,9 @@ def skyline_from_files(
         Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -1630,7 +1859,7 @@ def skyline_from_files(
         initial_shm_coeffs=shm_coeffs,
         sh_basis=sh_basis,
         is_cluster=is_cluster,
-        is_light_version=is_light_version,
+        streamlines_as_tubes=streamlines_as_tubes,
         glass_brain=glass_brain,
         bg_color=bg_color,
         tract_colors=tract_colors,
@@ -1655,7 +1884,7 @@ def skyline(
     sh_coeffs=None,
     sh_basis="descoteaux07",
     is_cluster=False,
-    is_light_version=False,
+    streamlines_as_tubes=False,
     glass_brain=False,
     bg_color=None,
     tract_colors=None,
@@ -1722,9 +1951,9 @@ def skyline(
         Unsupported values are logged and use latest Descoteaux07.
     is_cluster : bool, optional
         Whether to cluster the tractograms.
-    is_light_version : bool, optional
-        Whether to render tractograms as ``"Line"`` instead of ``"Tube"``,
-        which improves performance for large tractograms.
+    streamlines_as_tubes : bool, optional
+        Whether to render tractograms as ``"Tube"`` instead of ``"Line"``.
+        Lines are the default because tubes can be slow for large tractograms.
     glass_brain : bool, optional
         Whether to render surfaces black with the ``"basic"`` material at
         25% opacity and default the background to white.
@@ -1800,7 +2029,7 @@ def skyline(
         tractograms=tractograms,
         sh_coeffs=sh_coeffs,
         is_cluster=is_cluster,
-        is_light_version=is_light_version,
+        streamlines_as_tubes=streamlines_as_tubes,
         glass_brain=glass_brain,
         bg_color=bg_color,
         tract_colors=tract_colors,

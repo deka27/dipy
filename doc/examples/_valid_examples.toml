@@ -65,6 +65,7 @@ files = [
     "reslice_datasets.py",
     "snr_in_cc.py",
     "motion_correction.py",
+    "susceptibility_correction_sucor.py",
     "bias_correction_dwi.py",
 ]
 
@@ -96,6 +97,7 @@ files = [
     "reconst_dsi_metrics.py",
     "reconst_dsid.py",
     "reconst_dti.py",
+    "reconst_dti_advanced.py",
     "reconst_forecast.py",
     "reconst_fwdti.py",
     "reconst_gqi.py",
@@ -144,10 +146,12 @@ enable = true
 files = [
     "tracking_bootstrap_peaks.py",
     "tracking_deterministic.py",
+    "tracking_disco_phantom.py",
     "tracking_introduction_eudx.py",
     "tracking_pft.py",
     "tracking_ptt.py",
     "tracking_probabilistic.py",
+    "tracking_accel.py",
     "tracking_sfm.py",
     "tracking_stopping_criterion.py",
     "tracking_rumba.py",
@@ -242,7 +246,6 @@ enable = true
 files = [
     "reconst_csa_parallel.py",
     "reconst_csd_parallel.py",
-    "tracking_disco_phantom.py",
 ]
 
 [file_formats]

@@ -7,9 +7,14 @@ import warnings
 
 import numpy as np
 
+from dipy.accel.multiproc import get_usable_cpu_affinity
 from dipy.core.gradients import unique_bvals_tolerance
 from dipy.direction.peaks import PeaksAndMetrics, _pam_from_attrs
-from dipy.reconst._force_search import search_inner_product as _cython_search
+from dipy.reconst._force_search import (
+    prepare_pruned_search,
+    search_inner_product as _cython_search,
+    search_inner_product_pruned,
+)
 from dipy.reconst.base import ReconstFit, ReconstModel
 from dipy.reconst.multi_voxel import MultiVoxelFit, multi_voxel_fit
 from dipy.reconst.shm import sf_to_sh, sh_to_sf_matrix
@@ -28,7 +33,6 @@ from dipy.sims.force import (
     save_force_simulations,
 )
 from dipy.utils.logging import logger
-from dipy.utils.multiproc import get_usable_cpu_affinity
 from dipy.utils.optpkg import optional_package
 
 ray, has_ray, _ = optional_package("ray")
@@ -369,7 +373,9 @@ class SignalIndex:
     """Index for inner product similarity search.
 
     Uses optimized Cython BLAS for fast matrix multiplication
-    and streaming heap for memory-efficient top-k selection.
+    and streaming heap for memory-efficient top-k selection. Large low-rank
+    libraries are searched with a bound that discards most rows before they
+    are scored; scores are the exhaustive ones up to float32 rounding.
 
     Parameters
     ----------
@@ -383,6 +389,7 @@ class SignalIndex:
         self.d = int(d)
         self.ntotal = 0
         self._xb = None
+        self._prune = None
 
     def add(self, x):
         """Add vectors to the index.
@@ -421,6 +428,7 @@ class SignalIndex:
             self._xb = np.vstack([self._xb, x])
 
         self.ntotal = len(self._xb)
+        self._prune = prepare_pruned_search(self._xb)
 
     def search(self, x, k):
         """Search for k nearest neighbors by inner product.
@@ -470,14 +478,19 @@ class SignalIndex:
             )
             k = self.ntotal
 
-        # Use optimized Cython search (SciPy BLAS + streaming heap)
-        distances, indices = _cython_search(x, self._xb, k)
+        if self._prune is None:
+            distances, indices = _cython_search(x, self._xb, k)
+        else:
+            distances, indices, _ = search_inner_product_pruned(
+                x, self._xb, self._prune, k
+            )
 
         return distances, indices
 
     def reset(self):
         """Remove all vectors from the index."""
         self._xb = None
+        self._prune = None
         self.ntotal = 0
 
     def __repr__(self):
@@ -763,7 +776,7 @@ class FORCEModel(ReconstModel):
         FORCE (FORward matching for Complex microstructure Estimation) model
         :footcite:p:`Shah2026`.
 
-        FORCE is a forward modeling paradigm that reframes how diffusion data
+        FORCE is a forward matching paradigm that reframes how diffusion data
         is analyzed. Instead of inverting the measured signal, FORCE simulates
         a large set of biologically plausible intra-voxel fiber configurations
         and tissue compositions. It then identifies the best-matching simulation
@@ -1190,6 +1203,9 @@ class FORCEModel(ReconstModel):
         into a MultiVoxelFit.  The method itself handles both 1-D
         (single voxel) and 2-D (batch) inputs directly.
 
+        A voxel whose signal is zero in every volume matches every library
+        entry equally; it is not searched and all its parameters are zero.
+
         For parallel execution, use engine="ray", n_jobs=4 arguments in model
         fit() call.
 
@@ -1215,6 +1231,9 @@ class FORCEModel(ReconstModel):
         single = data.ndim == 1
         data2d = data.reshape(1, -1) if single else data
         data2d = np.ascontiguousarray(data2d, dtype=np.float32)
+        nonzero = np.any(data2d, axis=1)
+        if not nonzero.all():
+            data2d = data2d[nonzero]
 
         norms = np.linalg.norm(data2d, axis=1, keepdims=True).astype(np.float32)
         norms[norms == 0] = 1.0
@@ -1245,6 +1264,14 @@ class FORCEModel(ReconstModel):
             params_arrays["ambiguity"] = A
             params_arrays["entropy"] = np.full(n_vox, np.nan, dtype=np.float32)
 
+        b0s = None if self.gtab is None else self.gtab.b0s_mask
+        if b0s is not None and b0s.any():
+            pred = params_arrays["predicted_signal"]
+            scale = np.einsum("ij,ij->i", data2d, pred, dtype=np.float64) / np.maximum(
+                np.einsum("ij,ij->i", pred, pred, dtype=np.float64), EPSILON
+            )
+            params_arrays["s0"] = (scale * pred[:, b0s].mean(axis=1)).astype(np.float32)
+
         # Per-microstructure uncertainty and ambiguity from posterior density.
         # The FWHM-KDE ambiguity is the dominant serial cost; numpy releases the
         # GIL on its large reductions, so fan the per-parameter loop over threads.
@@ -1272,6 +1299,14 @@ class FORCEModel(ReconstModel):
         for param, (u, a) in micro_results:
             params_arrays[f"uncertainty_{param}"] = u
             params_arrays[f"ambiguity_{param}"] = a
+
+        if not nonzero.all():
+            for k, v in params_arrays.items():
+                if v is not None:
+                    full = np.zeros((nonzero.size,) + v.shape[1:], dtype=v.dtype)
+                    full[nonzero] = v
+                    params_arrays[k] = full
+        n_vox = nonzero.size
 
         if kwargs.pop("_raw", False):
             return params_arrays
@@ -1398,6 +1433,14 @@ class FORCEFit(ReconstFit):
     def predicted_signal(self):
         """Predicted signal from matched library entry (cleaned DWI)."""
         return self._params.get("predicted_signal", None)
+
+    @property
+    def S0_hat(self):
+        """S0: b0 signal of the matched signal scaled to the data by least squares.
+
+        None when the gradient table has no b0 volumes.
+        """
+        return self._params.get("s0", None)
 
     @property
     def uncertainty(self):

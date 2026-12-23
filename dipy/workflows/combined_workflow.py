@@ -34,9 +34,6 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import socket
-import socketserver
-import subprocess
 import sys
 import time
 import traceback
@@ -46,7 +43,12 @@ import webbrowser
 
 import numpy as np
 
+from dipy.align.imaffine import AffineMap
 from dipy.data import fetch_30_bundle_atlas_hcp842
+from dipy.desktop.constants import MAX_FILES
+from dipy.desktop.environment import missing_viz_requirements, open_in_skyline
+from dipy.desktop.ipc import exclusive_address_use
+from dipy.desktop.registration import ensure_app_registered
 from dipy.io.bids import (
     BIDS_ENTITY_ORDER,
     build_entity_name,
@@ -60,7 +62,8 @@ from dipy.io.bids import (
     validate_dataset,
     write_dataset_description,
 )
-from dipy.io.image import load_nifti, load_nifti_data
+from dipy.io.image import load_nifti, load_nifti_data, save_nifti
+from dipy.io.utils import is_header_compatible, split_filename_extension
 from dipy.utils.logging import file_handler, logger
 from dipy.utils.optpkg import optional_package
 from dipy.workflows import interactive, report, templates
@@ -68,6 +71,7 @@ from dipy.workflows.cli import cli_flows
 from dipy.workflows.multi_io import _resolve_path_or_pattern, connect_output_paths
 from dipy.workflows.qc import qc_result, run_stage_qc
 from dipy.workflows.stage_isolation import execute_stage_isolated
+from dipy.workflows.utils import resolve_phase_encoding_axis, sidecar_metadata
 from dipy.workflows.workflow import Workflow
 
 try:  # standard module since Python 3.11
@@ -495,10 +499,10 @@ def validate_pipeline_config(pipeline_stages):
             stage_outputs[stage_name] = outputs
             errors.extend(_stage_parameter_errors(stage=stage))
         except ValueError as e:
-            errors.append(f"Stage '{stage_name}': {str(e)}")
+            errors.append(f"Stage '{stage_name}': {e!s}")
         except Exception as e:
             errors.append(
-                f"Stage '{stage_name}': Failed to introspect CLI '{cli_name}': {str(e)}"
+                f"Stage '{stage_name}': Failed to introspect CLI '{cli_name}': {e!s}"
             )
 
     for stage in pipeline_stages:
@@ -534,7 +538,56 @@ def validate_pipeline_config(pipeline_stages):
                     f"{sorted(available_outputs)}"
                 )
 
+        if "unless" in stage:
+            unless_refs = _stage_references(stage={"unless": stage["unless"]})
+            if not stage.get("optional", False):
+                errors.append(
+                    f"Stage '{stage_name}': 'unless' needs 'optional = true', as "
+                    "it skips the stage"
+                )
+            if not unless_refs or any(not ref.startswith("io.") for ref in unless_refs):
+                errors.append(
+                    f"Stage '{stage_name}': 'unless' takes references to [io] "
+                    'entries, such as "${io.dwi_opp_phase}"'
+                )
+
+        fallback = stage.get("fallback")
+        if fallback is None:
+            continue
+        if not isinstance(fallback, dict):
+            errors.append(f"Stage '{stage_name}': 'fallback' must be a table")
+            continue
+        if not stage.get("optional", False):
+            errors.append(
+                f"Stage '{stage_name}': 'fallback' needs 'optional = true', as it "
+                "only applies when the stage is skipped"
+            )
+        unknown = sorted(set(fallback) - set(stage_outputs.get(stage_name, ())))
+        if unknown and stage_name in stage_outputs:
+            errors.append(
+                f"Stage '{stage_name}': 'fallback' names unknown outputs "
+                f"{unknown}. Available: {sorted(stage_outputs[stage_name])}"
+            )
+
     return len(errors) == 0, errors
+
+
+def _stage_inputs(*, stage):
+    """The entries of a stage that it reads when it runs.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+
+    Returns
+    -------
+    dict
+        ``stage`` without ``unless`` and ``fallback``: a ``fallback`` is read
+        only when the stage is skipped, so what it refers to does not decide
+        whether the stage can run.
+    """
+    return {k: v for k, v in stage.items() if k not in ("unless", "fallback")}
 
 
 def _unset_io_inputs(*, stage, io_config):
@@ -550,14 +603,57 @@ def _unset_io_inputs(*, stage, io_config):
     Returns
     -------
     list of str
-        Sorted ``[io]`` keys, excluding the ``out_*`` ones.
+        Sorted ``[io]`` keys, excluding the ``out_*`` ones. The ``unless``
+        and ``fallback`` entries are not inputs of the stage.
     """
-    refs = _stage_references(stage=stage)
+    refs = _stage_references(stage=_stage_inputs(stage=stage))
     keys = {ref.split(".", 1)[1] for ref in refs if ref.startswith("io.")}
     return sorted(
         key
         for key in keys
         if not key.startswith("out_") and not str(io_config.get(key, "") or "").strip()
+    )
+
+
+def _unless_keys(*, stage):
+    """The ``[io]`` keys named by the ``unless`` entry of a stage.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+
+    Returns
+    -------
+    list of str
+        Sorted ``[io]`` keys, empty when the stage has no ``unless``.
+    """
+    refs = _stage_references(stage={"unless": stage.get("unless")})
+    return sorted(ref.split(".", 1)[1] for ref in refs if ref.startswith("io."))
+
+
+def _reads_without_fallback(*, stage, skipped_stage):
+    """Tell whether a stage reads an output a skipped stage has no fallback for.
+
+    Parameters
+    ----------
+    stage : dict
+        Stage configuration from a ``[[pipeline]]`` section.
+    skipped_stage : dict
+        Configuration of a skipped optional stage ``stage`` depends on.
+
+    Returns
+    -------
+    bool
+        True when a reference of ``stage`` to ``skipped_stage`` names an
+        output absent from its ``fallback`` table.
+    """
+    prefix = f"{skipped_stage['name']}."
+    fallback = skipped_stage.get("fallback") or {}
+    return any(
+        ref[len(prefix) :] not in fallback
+        for ref in _stage_references(stage=_stage_inputs(stage=stage))
+        if ref.startswith(prefix)
     )
 
 
@@ -567,7 +663,13 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     A stage marked ``optional = true`` is skipped when an ``[io]`` entry it
     references is empty, for instance a T1 registration run without a T1
     image. An optional stage reading the outputs of a skipped stage is
-    skipped too.
+    skipped too, unless the skipped stage gives a ``fallback`` for every
+    output read: those outputs then stand for the fallback values, so the
+    stages after it run as if it had been left out of the pipeline.
+
+    An optional stage with an ``unless`` entry is also skipped when every
+    ``[io]`` entry named there has a value. This is how one of two
+    alternative stages is left out when the inputs of the other are given.
 
     Parameters
     ----------
@@ -586,7 +688,8 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     Raises
     ------
     PipelineError
-        If a stage that is not optional reads the outputs of a skipped stage.
+        If a stage that is not optional reads an output of a skipped stage
+        that has no fallback.
     """
     stage_map = {stage["name"]: stage for stage in pipeline_stages}
     dependencies = build_dependency_graph(pipeline_stages)
@@ -595,10 +698,21 @@ def optional_stages_to_skip(*, pipeline_stages, execution_order, io_config):
     for name in execution_order:
         stage = stage_map[name]
         unset = _unset_io_inputs(stage=stage, io_config=io_config)
-        upstream = sorted(dependencies.get(name, set()) & skipped.keys())
+        upstream = sorted(
+            dep
+            for dep in dependencies.get(name, set()) & skipped.keys()
+            if _reads_without_fallback(stage=stage, skipped_stage=stage_map[dep])
+        )
+
+        unless = _unless_keys(stage=stage)
+        replaced = unless and all(
+            str(io_config.get(key, "") or "").strip() for key in unless
+        )
 
         if stage.get("optional", False) and unset:
             skipped[name] = f"no value for {', '.join(f'io.{k}' for k in unset)}"
+        elif stage.get("optional", False) and replaced:
+            skipped[name] = f"not needed with {', '.join(f'io.{k}' for k in unless)}"
         elif upstream and stage.get("optional", False):
             skipped[name] = f"needs the skipped stage(s) {', '.join(upstream)}"
         elif upstream:
@@ -762,6 +876,9 @@ def resolve_stage_parameters(
     def resolve_value(value):
         """Recursively resolve variables."""
         if isinstance(value, str):
+            whole = re.fullmatch(r"\$\{io\.([^}]+)\}", value)
+            if whole:  # a lone [io] reference keeps the type of the value
+                return io_config.get(whole.group(1), "")
             matches = re.findall(r"\$\{([^}]+)\}", value)
             for match in matches:
                 parts = match.split(".")
@@ -1035,7 +1152,7 @@ def resolve_output_conflicts(*, config, conflicts):
 # that DIPY's OpenMP extensions load in this process.
 _ISOLATED_STAGE_CLIS = frozenset(["dipy_brain_mask"])
 
-_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional")
+_STAGE_KEYS = ("name", "cli", "inputs", "params", "optional", "fallback", "unless")
 
 
 def _stage_run_params(*, resolved_config):
@@ -1128,7 +1245,7 @@ def _write_stage_qc(
         else:
             try:
                 resolved = resolve_stage_parameters(
-                    stage_map[name], resolved_outputs, io_config
+                    _stage_inputs(stage=stage_map[name]), resolved_outputs, io_config
                 )
             except ValueError:
                 resolved = stage_map[name]
@@ -1244,7 +1361,10 @@ def execute_pipeline_stage(
 
     workflow_params = _stage_run_params(
         resolved_config=resolve_stage_parameters(
-            stage_config, resolved_outputs, io_config, known_stages=known_stages
+            _stage_inputs(stage=stage_config),
+            resolved_outputs,
+            io_config,
+            known_stages=known_stages,
         )
     )
 
@@ -1825,6 +1945,92 @@ def _downstream_stages(*, stage_name, dependencies):
     return found
 
 
+def _check_user_mask_grid(*, mask_file, io_config):
+    """Check that a user-provided mask is on the grid of the input DWI.
+
+    A mask on another grid, e.g. made from a T1, is not resampled: that would
+    hide a misalignment. It is rejected before any stage runs.
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the user-provided mask.
+    io_config : dict
+        IO configuration, whose ``dwi`` entry is the input DWI.
+
+    Raises
+    ------
+    PipelineError
+        If the shape or affine of the mask differ from those of the DWI.
+    """
+    dwi_file = io_config.get("dwi")
+    if not isinstance(dwi_file, (str, os.PathLike)) or not Path(dwi_file).is_file():
+        return
+    if not is_header_compatible(mask_file, dwi_file):
+        raise PipelineError(
+            f"User-provided mask {mask_file} is not on the grid of the input DWI "
+            f"{dwi_file}. Resample or register the mask to the DWI first."
+        )
+
+
+def _user_mask_on_grid(
+    *, mask_file, stage_name, stage_config, resolved_outputs, io_config
+):
+    """Bring a user-provided mask onto the grid of the data of a mask stage.
+
+    The user mask is on the grid of the input DWI; when an earlier stage
+    reslices the DWI, it is resampled onto the new grid (nearest neighbour).
+
+    Parameters
+    ----------
+    mask_file : str
+        Path to the user-provided mask.
+    stage_name : str
+        Name of the mask stage the user mask replaces.
+    stage_config : dict
+        Configuration of that stage.
+    resolved_outputs : dict
+        Mapping of stage_name -> {output_param -> file_path}.
+    io_config : dict
+        IO configuration.
+
+    Returns
+    -------
+    str
+        ``mask_file`` when it is already on the grid of the data, or when the
+        input of the stage is not a single file. Otherwise the resampled mask,
+        written to the output directory as ``<mask name>_<stage name>``.
+    """
+    params = _stage_run_params(
+        resolved_config=resolve_stage_parameters(
+            stage_config, resolved_outputs, io_config
+        )
+    )
+    data_file = params.get("input_files")
+    if not isinstance(data_file, (str, os.PathLike)) or not Path(data_file).is_file():
+        return mask_file
+    if is_header_compatible(mask_file, data_file):
+        return mask_file
+
+    _, data_affine, data_img = load_nifti(data_file, return_img=True, as_ndarray=False)
+    mask, mask_affine = load_nifti(mask_file)
+
+    on_grid = AffineMap(
+        np.eye(4),
+        domain_grid_shape=data_img.shape[:3],
+        domain_grid2world=data_affine,
+        codomain_grid_shape=mask.shape[:3],
+        codomain_grid2world=mask_affine,
+    ).transform(mask.astype(np.float64), interpolation="nearest")
+    name, ext = split_filename_extension(mask_file)
+    out_file = str(Path(io_config.get("out_dir", ".")) / f"{name}_{stage_name}{ext}")
+    save_nifti(out_file, (on_grid > 0).astype(np.uint8), data_affine)
+    logger.info(
+        f"Resampled the user-provided mask onto the grid of {data_file}: {out_file}"
+    )
+    return out_file
+
+
 def _stage_params_fingerprint(
     *, stage_config, resolved_outputs, io_config, known_stages
 ):
@@ -1853,7 +2059,10 @@ def _stage_params_fingerprint(
     try:
         params = _stage_run_params(
             resolved_config=resolve_stage_parameters(
-                stage_config, resolved_outputs, io_config, known_stages=known_stages
+                _stage_inputs(stage=stage_config),
+                resolved_outputs,
+                io_config,
+                known_stages=known_stages,
             )
         )
     except Exception:
@@ -2102,6 +2311,26 @@ def execute_semantic_pipeline(
         run_id=run_id,
     )
 
+    def skip_optional(*, stage_name):
+        """Record a skipped optional stage, its fallback standing for its outputs."""
+        fallback = stage_map[stage_name].get("fallback")
+        if fallback:
+            resolved_outputs[stage_name] = resolve_stage_parameters(
+                fallback, resolved_outputs, io_config, known_stages=stage_names
+            )
+        stages_info.append(
+            {
+                "name": stage_name,
+                "cli": stage_map[stage_name].get("cli"),
+                "duration": 0.0,
+                "success": True,
+                "outputs": {},
+                "skipped": "optional",
+                "reason": optional_skips[stage_name],
+            }
+        )
+        write_qc(record=stages_info[-1])
+
     stage_state = _load_stage_state(out_dir=out_dir, stage_names=stage_names)
 
     if start:
@@ -2115,6 +2344,9 @@ def execute_semantic_pipeline(
             logger.info("=" * 60)
 
             for skipped_stage in skipped_stages:
+                if skipped_stage in optional_skips:
+                    skip_optional(stage_name=skipped_stage)
+                    continue
                 stage_config = stage_map[skipped_stage]
                 record = stage_state.get(skipped_stage, {})
                 discovered = discover_stage_outputs(
@@ -2167,7 +2399,9 @@ def execute_semantic_pipeline(
     # =====================================================================
 
     user_mask_stages = set()
-    if io_config.get("mask"):
+    user_mask = io_config.get("mask")
+    if user_mask:
+        _check_user_mask_grid(mask_file=user_mask, io_config=io_config)
         for stage in pipeline_stages:
             cli_name = stage.get("cli", "")
             if not cli_name:
@@ -2178,11 +2412,19 @@ def execute_semantic_pipeline(
                 continue
             if "out_mask" in stage_outputs:
                 sname = stage["name"]
-                resolved_outputs.setdefault(sname, {})["out_mask"] = io_config["mask"]
+                mask = user_mask
+                if sname not in execution_order:  # skipped by --start: data on disk
+                    mask = _user_mask_on_grid(
+                        mask_file=user_mask,
+                        stage_name=sname,
+                        stage_config=stage,
+                        resolved_outputs=resolved_outputs,
+                        io_config=io_config,
+                    )
+                resolved_outputs.setdefault(sname, {})["out_mask"] = mask
                 user_mask_stages.add(sname)
                 logger.info(
-                    f"Skipping stage '{sname}' — using user-provided mask: "
-                    f"{io_config['mask']}"
+                    f"Skipping stage '{sname}' — using user-provided mask: {user_mask}"
                 )
 
     executed = set()
@@ -2192,21 +2434,18 @@ def execute_semantic_pipeline(
         stage_start = time.perf_counter()
 
         if stage_name in optional_skips:
-            stages_info.append(
-                {
-                    "name": stage_name,
-                    "cli": stage_config.get("cli"),
-                    "duration": 0.0,
-                    "success": True,
-                    "outputs": {},
-                    "skipped": "optional",
-                    "reason": optional_skips[stage_name],
-                }
-            )
-            write_qc(record=stages_info[-1])
+            skip_optional(stage_name=stage_name)
             continue
 
         if stage_name in user_mask_stages:
+            # the data of the stage exists only now, e.g. a resliced DWI
+            resolved_outputs[stage_name]["out_mask"] = _user_mask_on_grid(
+                mask_file=user_mask,
+                stage_name=stage_name,
+                stage_config=stage_config,
+                resolved_outputs=resolved_outputs,
+                io_config=io_config,
+            )
             stages_info.append(
                 {
                     "name": stage_name,
@@ -2328,7 +2567,7 @@ def execute_semantic_pipeline(
                 logger.debug(f"Stage '{stage_name}' outputs: {outputs}")
 
         except Exception as e:
-            logger.error(f"Pipeline failed at stage '{stage_name}': {str(e)}")
+            logger.error(f"Pipeline failed at stage '{stage_name}': {e!s}")
             logger.error(traceback.format_exc())
             write_qc(
                 record={
@@ -2509,6 +2748,51 @@ def _fill_io_section(*, config, overrides, out_dir, out_report, reset_keys=()):
     os.makedirs(io_config["out_dir"], exist_ok=True)
 
     return io_config
+
+
+def _fill_phase_encoding(*, io_config):
+    """Find the phase encoding of the diffusion file when ``pe_dir`` has no value.
+
+    Only when an image with the opposite phase encoding or a T1 image is
+    given: the distortion corrections need the phase-encoding axis, and are
+    skipped without it. The axis is looked up as ``dipy_correct_sucor`` does:
+    in the JSON sidecar of the diffusion file, then, with an image of the
+    opposite phase encoding, in that image's sidecar and in the NIfTI headers
+    of the two.
+
+    Parameters
+    ----------
+    io_config : dict
+        Values of the ``[io]`` section, modified in place.
+    """
+    opposite = io_config.get("dwi_opp_phase")
+    if not (opposite or io_config.get("t1w")) or io_config.get("pe_dir"):
+        return
+    dwi = Path(str(io_config.get("dwi", "")))
+    metadata = sidecar_metadata(nifti_path=dwi)
+    pe_dir = metadata.get("PhaseEncodingDirection") or metadata.get("PhaseEncodingAxis")
+    source = "the JSON sidecar of the DWI"
+    if not pe_dir and opposite:
+        try:
+            axis, source = resolve_phase_encoding_axis(
+                pe_axis=None, pe_direction=None, nifti_paths=(dwi, opposite)
+            )
+            pe_dir = "ijk"[axis]
+        except (OSError, ValueError) as e:
+            logger.debug(f"Phase encoding not found: {e}")
+    if pe_dir:
+        io_config["pe_dir"] = pe_dir
+        logger.info(f"Phase encoding '{pe_dir}', from {source}")
+        return
+    message = (
+        "The phase-encoding axis is unknown: it is not in the JSON sidecar of "
+        "the DWI and pe_dir is not set in the [io] section. The susceptibility "
+        "distortion correction is skipped."
+    )
+    if opposite:
+        logger.warning(message)
+    else:
+        logger.info(message)
 
 
 def _write_pipeline_config(*, config, out_dir, timestamp, pipeline_name):
@@ -2831,8 +3115,10 @@ def _validate_io_refs(*, config, io_config):
     """Check that every ``${io.x}`` reference of a pipeline resolves to a file.
 
     Keys listed in ``_NON_PATH_IO_KEYS`` hold scalar metadata rather than
-    paths and are never checked against the filesystem. An empty entry used
-    only by optional stages is not an error: those stages are skipped.
+    paths and are never checked against the filesystem, nor are values that
+    are not strings, such as numbers given to stage parameters. An empty
+    entry used only by optional stages is not an error: those stages are
+    skipped.
 
     Parameters
     ----------
@@ -2867,7 +3153,10 @@ def _validate_io_refs(*, config, io_config):
     invalid = []
 
     for ref, io_key in sorted(required_refs | optional_refs):
-        path = str(io_config.get(io_key, "") or "")
+        value = io_config.get(io_key, "")
+        if value is not None and not isinstance(value, (str, os.PathLike)):
+            continue  # a number or a list, e.g. a parameter value, is no path
+        path = str(value or "")
         if not path.strip():
             if (ref, io_key) in required_refs:
                 missing.append((ref, io_key))
@@ -2962,16 +3251,28 @@ def _validate_mask_file(*, mask_file):
 # =============================================================================
 # AutoFlow Workflow
 # =============================================================================
+_MAX_REQUEST_BYTES = 1 << 20
+
+
 class _ReportHandler(http.server.SimpleHTTPRequestHandler):
     """Serve a report and launch Skyline on the files it lists.
 
-    HTML pages are served with a ``<meta name="dipy-qc-token">`` tag holding
-    the server token, which their buttons send back with the file to open in
-    a ``POST /qc-open`` request. A launch requires that token, so that no
-    other web page can trigger one. The request names the file by its
+    The pages of a pipeline report, and the page the server was started for,
+    are served with a ``<meta name="dipy-qc-token">`` tag holding the server
+    token, which their buttons send back with the files to open in a
+    ``POST /qc-open`` request. A launch requires that token and an ``Origin``
+    that is this server, so that no other web page can trigger one. Every
+    other response is sent with ``Content-Security-Policy: sandbox
+    allow-scripts`` and ``X-Content-Type-Options: nosniff``, so that an HTML
+    or SVG file planted in the served folder runs without the origin of the
+    report and cannot read the token from its pages; the pages with the token
+    cannot be framed. Whoever can write to the folder, or to its ``reports``
+    folders, can still make a page that gets the token.
+    The request names the files by their
     :func:`~dipy.workflows.report.skyline_key`, and only files Skyline can
-    display under the served directory are known. The response body is the message the page shows when the
-    launch fails. Anything else is served statically.
+    display under the served directory are known. The response body is the
+    message the page shows when the launch fails. Anything else is served
+    statically.
 
     Parameters
     ----------
@@ -2980,16 +3281,102 @@ class _ReportHandler(http.server.SimpleHTTPRequestHandler):
     token : str, optional
         Secret a launch request must carry. Without it, every launch request
         is refused.
+    launcher : list of str, optional
+        Command prefix that opens files in Skyline; the file paths are appended.
+        When None, the serving interpreter is used and a launch is refused with
+        a 404 when its viewer packages are missing. A custom launcher may run
+        another environment, so it is not checked.
+    entry : str or Path, optional
+        Page the server was started for, which is served with the token like
+        the pages of a pipeline report. Without it, only those pages are.
     **kwargs
         Keyword arguments of :class:`http.server.SimpleHTTPRequestHandler`.
     """
 
-    def __init__(self, *args, token=None, **kwargs):
+    timeout = 10
+
+    def __init__(self, *args, token=None, launcher=None, entry=None, **kwargs):
         # The base class handles the request from its constructor.
         self.token = token
+        self.launcher = launcher
+        self.entry = None if entry is None else Path(entry).resolve()
+        self._sends_token = False
         super().__init__(*args, **kwargs)
 
+    def _carries_token(self, page):
+        """Tell whether a page is served with the token.
+
+        Parameters
+        ----------
+        page : str
+            File of an HTML page under the served directory.
+
+        Returns
+        -------
+        bool
+            True for the page the server was started for and for the pages a
+            pipeline report writes under ``reports/``. Any other HTML file, for
+            instance one planted in the folder, is served without the token.
+        """
+        if not page.endswith((".html", ".htm")):
+            return False
+        page = Path(page).resolve()
+        return page == self.entry or report.is_report_page(
+            root=self.directory, page=page
+        )
+
+    def _host_is_local(self):
+        """Refuse the request, and return False, unless it was sent to this server.
+
+        A web page whose DNS name was rebound to this machine sends its own
+        name in ``Host``; answering it would let that page read the report.
+        Any port is accepted, so that a forwarded port still works.
+        """
+        try:
+            hostname = urllib.parse.urlsplit(
+                f"//{self.headers.get('Host', '')}"
+            ).hostname
+        except ValueError:
+            hostname = None
+        if hostname in ("127.0.0.1", "localhost"):
+            return True
+        self.send_error(403, "This request does not come from a page of this report.")
+        return False
+
+    def _origin_is_local(self):
+        """Refuse the request, and return False, if a foreign page sent it.
+
+        Browsers name the page that sends a ``POST`` in ``Origin``, which has
+        to be the address the request went to; a page in a sandbox sends
+        ``null``. A request without it does not come from a page and still
+        has to carry the token.
+        """
+        origin = self.headers.get("Origin")
+        if origin is None or origin == f"http://{self.headers.get('Host')}":
+            return True
+        self.send_error(403, "This request does not come from a page of this report.")
+        return False
+
+    def end_headers(self):
+        """Finish the headers, restricting every response.
+
+        A response that carries no token is sandboxed; one that does cannot be
+        framed by another page.
+        """
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self._sends_token:
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        else:
+            self.send_header("Content-Security-Policy", "sandbox allow-scripts")
+        super().end_headers()
+
+    def do_HEAD(self):
+        if self._host_is_local():
+            super().do_HEAD()
+
     def do_GET(self):
+        if not self._host_is_local():
+            return
         if urllib.parse.urlparse(self.path).path == "/qc-open":
             self._reply(405, "Skyline is launched with a POST request.")
             return
@@ -2997,45 +3384,59 @@ class _ReportHandler(http.server.SimpleHTTPRequestHandler):
         page = self.translate_path(self.path)
         if os.path.isdir(page) and self.path.split("?", 1)[0].endswith("/"):
             page = os.path.join(page, "index.html")
-        if self.token and os.path.isfile(page) and page.endswith((".html", ".htm")):
+        if self.token and os.path.isfile(page) and self._carries_token(page):
             self._send_page(page=page)
         else:
             super().do_GET()
 
     def do_POST(self):
+        if not (self._host_is_local() and self._origin_is_local()):
+            return
         if urllib.parse.urlparse(self.path).path != "/qc-open":
             self._reply(404, "Not found.")
             return
 
         try:
-            length = min(int(self.headers.get("Content-Length") or 0), 65536)
+            length = max(
+                0, min(int(self.headers.get("Content-Length") or 0), _MAX_REQUEST_BYTES)
+            )
         except ValueError:
             length = 0
         fields = urllib.parse.parse_qs(
             self.rfile.read(length).decode("utf-8", errors="replace")
         )
         token = fields.get("token", [""])[0].encode()
-        target = fields.get("path", [""])[0]
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        targets = list(dict.fromkeys(fields.get("path", [])))
 
-        if (
-            not self.token
-            or not hmac.compare_digest(token, self.token.encode())
-            or host not in ("127.0.0.1", "localhost")
-        ):
+        if not self.token or not hmac.compare_digest(token, self.token.encode()):
             self._reply(403, "This request does not come from a page of this report.")
+            return
+        if not targets:
+            self._reply(400, "No file to open.")
+            return
+        if len(targets) > MAX_FILES:
+            self._reply(400, f"At most {MAX_FILES} files can be opened at once.")
+            return
+
         # A lookup, so that no file path is ever built from the request.
-        elif (path := report.skyline_files(root=self.directory).get(target)) is None:
-            self._reply(403, f"'{target}' is not a file served by this report.")
-        elif (skyline := shutil.which("dipy_skyline")) is None:
+        served = report.skyline_files(root=self.directory)
+        unknown = next((target for target in targets if target not in served), None)
+        if unknown is not None:
+            self._reply(403, f"'{unknown}' is not a file served by this report.")
+        elif self.launcher is None and (missing := missing_viz_requirements()):
             self._reply(
                 404,
-                "Skyline (dipy_skyline) was not found in this environment. "
-                "Install it, or run the command below yourself.",
+                "Skyline needs packages that are not installed: "
+                f'{", ".join(missing)}. Run "dipy_skyline --setup" in the '
+                "environment serving this report.",
             )
         else:
-            subprocess.Popen([skyline, report.skyline_argument(path=path)])
-            self._reply(200, f"Skyline launched on {path.name}.")
+            paths = [served[target] for target in targets]
+            open_in_skyline(paths, launcher=self.launcher)
+            if len(paths) == 1:
+                self._reply(200, f"Skyline launched on {paths[0].name}.")
+            else:
+                self._reply(200, f"Skyline launched on {len(paths)} files.")
 
     def _send_page(self, *, page):
         with open(page, "rb") as f:
@@ -3050,6 +3451,7 @@ class _ReportHandler(http.server.SimpleHTTPRequestHandler):
         )
         if not found:
             body = meta + body
+        self._sends_token = True
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -3066,6 +3468,23 @@ class _ReportHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class _ReportServer(http.server.ThreadingHTTPServer):
+    """Threaded HTTP server that refuses to share its port.
+
+    On Windows, ``SO_REUSEADDR``, which ``HTTPServer`` sets, lets another
+    process bind the same port and receive the requests, token included.
+    Dropping it is not enough there, since a process that sets it can still
+    take the port, so ``SO_EXCLUSIVEADDRUSE`` is set before binding.
+    """
+
+    allow_reuse_address = False
+
+    def server_bind(self):
+        """Bind the socket, exclusively on Windows."""
+        exclusive_address_use(self.socket)
+        super().server_bind()
 
 
 def _serve_html_report(*, report_path):
@@ -3085,24 +3504,26 @@ def _serve_html_report(*, report_path):
     report_dir = str(root)
     report_name = str(report_path.relative_to(root))
 
+    handler = partial(
+        _ReportHandler,
+        directory=report_dir,
+        token=secrets.token_urlsafe(32),
+        entry=report_path,
+    )
     host = "127.0.0.1"
     port = 8000
     while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind((host, port))
-                break
-            except OSError:
-                port += 1
+        try:
+            httpd = _ReportServer((host, port), handler)
+            break
+        except OSError:
+            port += 1
 
-    handler = partial(
-        _ReportHandler, directory=report_dir, token=secrets.token_urlsafe(32)
-    )
     url = f"http://localhost:{port}/{report_name}"
     logger.info(f"Serving report at: {url}")
     logger.info("Press Ctrl+C to stop the server.")
     webbrowser.open(url)
-    with socketserver.TCPServer((host, port), handler) as httpd:
+    with httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
@@ -3170,6 +3591,7 @@ class AutoFlow(Workflow):
         start=None,
         dry_run=False,
         list_pipelines=False,
+        register_skyline=False,
         out_dir="",
         out_report="reports.toml",
     ):
@@ -3237,6 +3659,11 @@ class AutoFlow(Workflow):
             Show execution plan without running commands.
         list_pipelines : bool, optional
             List all available predefined pipelines and exit.
+        register_skyline : bool, optional
+            Register Skyline as a desktop application of the user, so that the
+            *Open in Skyline* buttons of the reports work, unless a working
+            registration of any environment exists. Skipped on Linux without a
+            graphical session.
         out_dir : str, optional
             Output directory. When omitted, the ``out_dir`` of the ``[io]``
             section of the configuration, or the current directory. With
@@ -3262,6 +3689,9 @@ class AutoFlow(Workflow):
             sys.exit(2)
 
         inputs = _classify_inputs(input_files=input_files, bids_mode=bids)
+
+        if register_skyline:
+            ensure_app_registered()
 
         if inputs["report"]:
             logger.info(
@@ -3572,6 +4002,7 @@ class AutoFlow(Workflow):
         log_file_path = os.path.join(out_dir, f"{timestamp}_dipy_auto.log")
         with file_handler(log_file_path, level=logger.getEffectiveLevel()):
             logger.info(f"Log file: {log_file_path}")
+            _fill_phase_encoding(io_config=io_config)
 
             generated_config = config_file is None
             if generated_config:
@@ -3878,7 +4309,8 @@ sequence of str or None
                     "subject": run.subject,
                     "session": run.session,
                     "entities": run.label,
-                    "pe_dir": metadata.get("PhaseEncodingDirection"),
+                    "pe_dir": metadata.get("PhaseEncodingDirection")
+                    or metadata.get("PhaseEncodingAxis"),
                     "total_readout_time": metadata.get("TotalReadoutTime"),
                     "effective_echo_spacing": metadata.get("EffectiveEchoSpacing"),
                     "echo_time": metadata.get("EchoTime"),

@@ -19,11 +19,11 @@ from dipy.reconst.shm import real_sh_descoteaux, real_sh_tournier
 from dipy.utils.optpkg import optional_package
 from dipy.viz.skyline.compute import process_async_callbacks
 
-_, has_fury, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 _, has_imgui, _ = optional_package("imgui_bundle", min_version="1.93.0")
 if not (has_fury and has_imgui):
     pytest.skip(
-        "Requires fury>=2.1.0 and imgui_bundle>=1.93.0",
+        "Requires fury>=2.2.0 and imgui_bundle>=1.93.0",
         allow_module_level=True,
     )
 else:
@@ -32,10 +32,13 @@ else:
     from imgui_bundle import icons_fontawesome_6, imgui
 
     from dipy.viz.skyline.UI.manager import (
+        _ERROR_TITLE,
         _GROUP_LABELS,
         _GROUP_ORDER,
+        _MAX_ERROR_LINES,
         UIManager,
         UIWindow,
+        _error_dialog_text,
     )
     from dipy.viz.skyline.app import skyline
 
@@ -428,6 +431,114 @@ def test_update_loader_toggles_the_overlay_and_message(ui):
     assert window._loading_message == "Loading Files..."
 
 
+def _error_dialog_is_open(ui, window):
+    ui.frame(window.render)
+    return ui.frame(lambda: (window.render(), imgui.is_popup_open(_ERROR_TITLE))[1])
+
+
+def _error_dialog_okay_position(ui, window):
+    for _ in range(3):
+        ui.frame(window.render)
+
+    def probe():
+        window.render()
+        dialog = imgui.internal.find_window_by_name(_ERROR_TITLE)
+        padding = imgui.get_style().window_padding.y
+        return (
+            dialog.pos.x + dialog.size.x / 2,
+            dialog.pos.y + dialog.size.y - padding - imgui.get_frame_height() / 2,
+        )
+
+    return ui.frame(probe)
+
+
+def test_show_error_opens_a_dialog(ui):
+    window = _window()
+    assert not _error_dialog_is_open(ui, window)
+
+    window.show_error(["Skyline cannot open 'FA.NII'"])
+
+    assert _error_dialog_is_open(ui, window)
+
+
+def test_show_error_keeps_the_lines_already_shown(ui):
+    window = _window()
+
+    window.show_error(["first"])
+    window.show_error(["second"])
+
+    assert window._error_messages == ["first", "second"]
+
+
+def test_okay_closes_the_error_dialog(ui):
+    window = _window()
+    window.show_error(["Skyline cannot open 'FA.NII'"])
+    position = _error_dialog_okay_position(ui, window)
+    assert _error_dialog_is_open(ui, window)
+
+    for _ in range(3):
+        ui.frame(window.render, mouse=position)
+    ui.frame(window.render, mouse=position, press=True)
+    ui.frame(window.render, mouse=position)
+
+    assert not _error_dialog_is_open(ui, window)
+    assert window._error_messages == []
+
+
+def test_okay_closes_the_error_dialog_while_the_file_menu_is_requested(ui):
+    window = _window()
+    window.request_file_dialog = True
+    window.show_error(["Skyline cannot open 'notes.txt'"])
+    position = _error_dialog_okay_position(ui, window)
+
+    for _ in range(3):
+        ui.frame(window.render, mouse=position)
+    ui.frame(window.render, mouse=position, press=True)
+    ui.frame(window.render, mouse=position)
+
+    assert window._error_messages == []
+
+
+def test_error_dialog_waits_for_the_loader(ui):
+    window = _window()
+    window.update_loader(show=True)
+    window.show_error(["Skyline cannot open 'FA.NII'"])
+    assert not _error_dialog_is_open(ui, window)
+
+    window.update_loader(show=False)
+
+    assert _error_dialog_is_open(ui, window)
+
+
+def test_error_dialog_text_lists_every_line_within_the_limit():
+    messages = [f"error {index}" for index in range(_MAX_ERROR_LINES)]
+
+    assert _error_dialog_text(messages) == "\n".join(messages)
+
+
+def test_error_dialog_text_counts_the_lines_over_the_limit():
+    messages = [f"error {index}" for index in range(_MAX_ERROR_LINES + 5)]
+
+    lines = _error_dialog_text(messages).splitlines()
+
+    assert lines[:-1] == messages[:_MAX_ERROR_LINES]
+    assert lines[-1] == "... and 5 more, see the log"
+
+
+@pytest.mark.parametrize("name", ["notes.txt", "FA.NII"])
+def test_dropping_a_file_skyline_cannot_open_shows_a_dialog(
+    ui, import_viewer, tmp_path, name
+):
+    window = _window()
+    import_viewer.UI_window = window
+    assert not _error_dialog_is_open(ui, window)
+    (tmp_path / name).write_text("x")
+
+    import_viewer.handle_drop([str(tmp_path / name)])
+
+    assert _error_dialog_is_open(ui, window)
+
+
 def test_render_draws_an_empty_sidebar(ui):
     window = _window()
 
@@ -772,3 +883,69 @@ def test_global_slices_remain_interactive_with_collapsed_groups(
         np.testing.assert_array_equal(chunk.cross_section, np.round(before[2]))
     assert window.section_open_states == expansion
     assert window._group_open == groups
+
+
+def _add_image_section(window):
+    window.add(
+        "vol.nii.gz:vol", lambda *a, **k: (False, False, False), viz_type="image"
+    )
+
+
+def test_toggle_roi_drawing_needs_a_loaded_image(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+
+    window.toggle_roi_drawing()
+
+    assert window.roi_drawing is False
+    assert states == []
+
+
+def test_toggle_roi_drawing_flips_and_reports_the_state(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+    _add_image_section(window)
+
+    window.toggle_roi_drawing()
+    window.toggle_roi_drawing()
+
+    assert states == [True, False]
+    assert window.roi_drawing is False
+
+
+def test_removing_the_last_image_turns_roi_drawing_off(ui):
+    states = []
+    window = _window(draw_roi_callback=states.append)
+    _add_image_section(window)
+    window.add("roi:roi", lambda *a, **k: (False, False, False), viz_type="roi")
+    window.toggle_roi_drawing()
+
+    window.remove("roi:roi")
+    assert window.roi_drawing is True
+    window.remove("vol.nii.gz:vol")
+
+    assert window.roi_drawing is False
+    assert states == [True, False]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["_image_visualizations", "_peak_visualizations", "_sh_glyph_visualizations"],
+)
+def test_synchronized_views_hide_their_own_slice_sliders(ui, slice_viewer, kind):
+    viz = getattr(slice_viewer, kind)[0]
+
+    def drawn_height():
+        def render():
+            top = imgui.get_cursor_pos_y()
+            viz.render_widgets()
+            return imgui.get_cursor_pos_y() - top
+
+        return ui.draw(render)
+
+    viz._synchronize = False
+    own_sliders = drawn_height()
+    viz._synchronize = True
+    global_sliders_only = drawn_height()
+
+    assert own_sliders - global_sliders_only >= 3 * 26

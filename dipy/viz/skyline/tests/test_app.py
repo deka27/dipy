@@ -17,6 +17,7 @@ import numpy.testing as npt
 import pytest
 
 from dipy.data import default_sphere
+from dipy.desktop.constants import MAX_FILES
 from dipy.direction.peaks import PeaksAndMetrics
 from dipy.io.image import save_nifti
 from dipy.io.peaks import load_pam, save_pam
@@ -28,13 +29,16 @@ from dipy.viz.skyline.compute import process_async_callbacks
 
 _, has_pygfx, _ = optional_package("pygfx")
 if has_pygfx:
-    from pygfx.objects import KeyboardEvent
+    from fury.actor import Line
+    from fury.window import render_screens
+    from pygfx.objects import KeyboardEvent, PointerEvent
 
-_, has_fury, _ = optional_package("fury", min_version="2.1.0")
+_, has_fury, _ = optional_package("fury", min_version="2.2.0")
 if not has_fury:
-    pytest.skip("Requires fury>=2.1.0", allow_module_level=True)
+    pytest.skip("Requires fury>=2.2.0", allow_module_level=True)
 else:
     from PIL import Image
+    from fury.lib import PointerEvent
 
     from dipy.viz import skyline, skyline_from_files
     from dipy.viz.skyline.app import Skyline
@@ -146,6 +150,30 @@ def make_skyline(tmp_path):
 @pytest.fixture
 def image_skyline(make_skyline):
     return make_skyline(images=[_image_input()])
+
+
+SHIFTED_SCALED_AFFINE = np.array(
+    [
+        [2.0, 0.0, 0.0, 2.0],
+        [0.0, 2.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, -2.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+)
+
+
+@pytest.fixture
+def two_grids_skyline(make_skyline):
+    """An identity-grid image and a 2 mm shifted grid image of the same space."""
+    shifted = (_volume(seed=1), SHIFTED_SCALED_AFFINE, "shifted.nii.gz")
+    viewer = make_skyline(images=[_image_input("identity.nii.gz"), shifted])
+    return viewer, *viewer._image_visualizations
+
+
+def _click(image, voxel):
+    image.actor.handle_event(
+        PointerEvent(type="pointer_down", x=0, y=0, pick_info={"index": voxel})
+    )
 
 
 def test_stealth_viewer_writes_the_requested_png(tmp_path, make_skyline):
@@ -394,11 +422,18 @@ def test_clustered_tractograms_build_cluster_visualizations(make_skyline):
     assert isinstance(viewer._tractogram_visualizations[0], ClusterStreamline3D)
 
 
-def test_light_version_renders_streamlines_as_lines(make_skyline):
-    viewer = make_skyline(tractograms=[_tractogram_input()], is_light_version=True)
+@pytest.mark.parametrize(
+    "kwargs, line_type",
+    [
+        ({}, "Line"),
+        ({"streamlines_as_tubes": False}, "Line"),
+        ({"streamlines_as_tubes": True}, "Tube"),
+    ],
+)
+def test_tractograms_render_as_lines_by_default(make_skyline, kwargs, line_type):
+    viewer = make_skyline(tractograms=[_tractogram_input()], **kwargs)
 
-    assert viewer._is_light_version is True
-    assert viewer._tractogram_visualizations[0]._line_type == "Line"
+    assert viewer._tractogram_visualizations[0]._line_type == line_type
 
 
 @pytest.mark.parametrize("sh_coeffs", [None, []])
@@ -1661,3 +1696,355 @@ def test_global_position_preserves_unsynchronized_shared_state_without_affine(
         [child.material.plane[3] for child in fixed.actor.children],
         before_planes[:, 3] + len(viewer._image_visualizations) * 0.005,
     )
+
+
+def _wait_for_images(viewer, count):
+    deadline = time.monotonic() + 10
+    while len(viewer._image_visualizations) < count and time.monotonic() < deadline:
+        process_async_callbacks()
+        viewer._drain_pending_visualizations()
+        time.sleep(0.01)
+
+
+def test_files_received_from_other_launches_load_into_the_viewer(
+    make_skyline, tmp_path
+):
+    path = tmp_path / "second.nii.gz"
+    save_nifti(str(path), _volume(seed=3), AFFINE)
+    viewer = make_skyline(images=[_image_input()])
+    viewer._pending_open_paths = [str(path)]
+
+    viewer._open_pending_files()
+
+    assert viewer._pending_open_paths == []
+    _wait_for_images(viewer, 2)
+    assert len(viewer._image_visualizations) == 2
+    assert viewer._image_visualizations[-1].name == "second.nii.gz"
+
+
+def test_dropped_files_load_into_the_viewer(make_skyline, tmp_path):
+    path = tmp_path / "dropped.nii.gz"
+    save_nifti(str(path), _volume(seed=4), AFFINE)
+    viewer = make_skyline(images=[_image_input()])
+
+    viewer.handle_drop([str(path), str(path)])
+
+    assert viewer._pending_open_paths == [str(path)]
+    viewer._open_pending_files()
+    _wait_for_images(viewer, 2)
+    assert viewer._image_visualizations[-1].name == "dropped.nii.gz"
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("text", "unsupported file type"),
+        ("upper", "lower case"),
+        ("folder", "no such file"),
+        ("relative", "must be absolute"),
+    ],
+)
+def test_dropped_files_skyline_cannot_open_are_skipped_with_a_warning(
+    make_skyline, tmp_path, caplog, kind, reason
+):
+    good = tmp_path / "good.nii.gz"
+    save_nifti(str(good), _volume(seed=4), AFFINE)
+    bad = {
+        "text": tmp_path / "notes.txt",
+        "upper": tmp_path / "UPPER.NII.GZ",
+        "folder": tmp_path / "folder.nii.gz",
+        "relative": "rel.nii.gz",
+    }[kind]
+    if kind in ("text", "upper"):
+        bad.write_text("x")
+    elif kind == "folder":
+        bad.mkdir()
+    viewer = make_skyline()
+
+    with caplog.at_level(logging.WARNING):
+        viewer.handle_drop([str(bad), str(good)])
+
+    assert viewer._pending_open_paths == [str(good)]
+    assert "Skyline cannot open" in caplog.text
+    assert reason in caplog.text
+
+
+def _touch_files(tmp_path, count):
+    paths = [tmp_path / f"file{index}.nii.gz" for index in range(count)]
+    for path in paths:
+        path.touch()
+    return [str(path) for path in paths]
+
+
+@pytest.mark.parametrize("batches", [(MAX_FILES + 1,), (MAX_FILES - 1, 3)])
+def test_dropping_more_than_the_file_limit_keeps_the_first_files(
+    make_skyline, tmp_path, caplog, batches
+):
+    paths = _touch_files(tmp_path, sum(batches))
+    viewer = make_skyline()
+
+    with caplog.at_level(logging.WARNING):
+        start = 0
+        for size in batches:
+            viewer.handle_drop(paths[start : start + size])
+            start += size
+
+    assert viewer._pending_open_paths == paths[:MAX_FILES]
+    assert f"at most {MAX_FILES} files" in caplog.text
+
+
+def test_dropping_a_queued_file_again_does_not_count_against_the_limit(
+    make_skyline, tmp_path, caplog
+):
+    paths = _touch_files(tmp_path, MAX_FILES)
+    viewer = make_skyline()
+    viewer.handle_drop(paths)
+
+    with caplog.at_level(logging.WARNING):
+        viewer.handle_drop(paths[:1])
+
+    assert viewer._pending_open_paths == paths
+    assert "at most" not in caplog.text
+
+
+def test_roi_drawing_pauses_the_camera_controller(image_skyline):
+    window = image_skyline.window
+    controller = window.screens[0].controller
+
+    image_skyline.set_roi_drawing(True)
+    assert window.drawing_enabled is True
+    assert controller.enabled is False
+    image_skyline.set_roi_drawing(False)
+
+    assert window.drawing_enabled is False
+    assert controller.enabled is True
+
+
+def test_roi_drawing_needs_an_image(make_skyline):
+    viewer = make_skyline(rois=[_roi_input()])
+
+    viewer.set_roi_drawing(True)
+
+    assert viewer.roi_drawing is False
+    assert viewer.window.drawing_enabled is False
+    assert viewer.window.screens[0].controller.enabled is True
+
+
+def test_drawn_stroke_becomes_an_roi_visualization(
+    image_skyline, rectangle, draw_stroke
+):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(image_skyline.active_image, rectangle)
+
+    (roi,) = image_skyline._roi_visualizations
+    assert isinstance(roi, ROI3D)
+    assert roi.roi.sum() == 6
+    assert len(roi.outline) == 4
+    npt.assert_allclose(roi.affine, image_skyline.active_image.affine)
+
+
+def test_stroke_is_ignored_while_drawing_is_off(image_skyline, rectangle, draw_stroke):
+    draw_stroke(image_skyline.active_image, rectangle)
+
+    assert image_skyline._roi_visualizations == []
+
+
+def test_each_drawn_stroke_gets_its_own_roi_name(image_skyline, rectangle, draw_stroke):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(image_skyline.active_image, rectangle)
+    draw_stroke(image_skyline.active_image, rectangle + 1)
+
+    names = [roi.path for roi in image_skyline._roi_visualizations]
+    assert len(set(names)) == 2
+
+
+def test_image_added_while_drawing_yields_an_roi_from_a_stroke(
+    image_skyline, rectangle, draw_stroke
+):
+    image_skyline.set_roi_drawing(True)
+    second = Image3D("second.nii.gz", _volume(seed=2), affine=AFFINE)
+
+    image_skyline._add_visualization(second)
+    draw_stroke(second, rectangle)
+
+    (roi,) = image_skyline._roi_visualizations
+    assert roi.roi.sum() == 6
+
+
+def test_refresh_keeps_the_roi_preview_in_the_scene(image_skyline):
+    image_skyline.set_roi_drawing(True)
+    image_skyline._show_roi_preview(np.array([[0.0, 0, 0], [1, 0, 0], [1, 1, 0]]))
+    preview = image_skyline._roi_preview
+    scene = image_skyline.window.screens[0].scene.main_scene
+
+    image_skyline._perform_refresh()
+
+    assert preview in scene.children
+
+
+def test_roi_preview_is_a_dotted_segment_over_an_opaque_slice(image_skyline):
+    window = image_skyline.window
+    behind = image_skyline.active_image.state[2] - 0.5
+    segment = np.array([[1.5, 1.5, behind], [6.5, 1.5, behind]])
+
+    image_skyline._show_roi_preview(segment)
+
+    preview = image_skyline._roi_preview
+    assert preview.material.dash_pattern
+    npt.assert_allclose(preview.geometry.positions.data, segment)
+    render_screens(window.renderer, window.screens)
+    pixels = np.asarray(window.snapshot())[..., :3]
+    assert np.sum(np.all(pixels == (255, 255, 153), axis=-1)) > 100
+
+
+def _scene_lines(viewer):
+    scene = viewer.window.screens[0].scene.main_scene
+    return list(scene.iter(lambda obj: isinstance(obj, Line)))
+
+
+def _release_at(viewer, fraction):
+    x, y, width, height = viewer.window.screens[0].viewport.rect
+    viewer.window.renderer.dispatch_event(
+        PointerEvent(
+            type="pointer_up",
+            x=x + fraction * width,
+            y=y + fraction * height,
+            button=1,
+        )
+    )
+
+
+def test_fury_draws_the_stroke_while_it_is_drawn(image_skyline, rectangle, draw_stroke):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(
+        image_skyline.active_image,
+        rectangle,
+        window=image_skyline.window,
+        release=False,
+    )
+    image_skyline._perform_refresh()
+
+    fury_stroke, closing = sorted(
+        _scene_lines(image_skyline), key=lambda obj: bool(obj.material.dash_pattern)
+    )
+    assert closing.material.dash_pattern
+    assert len(fury_stroke.geometry.positions.data) >= len(rectangle)
+
+
+def test_a_released_stroke_leaves_only_the_roi(image_skyline, rectangle, draw_stroke):
+    image_skyline.set_roi_drawing(True)
+
+    draw_stroke(image_skyline.active_image, rectangle, window=image_skyline.window)
+
+    assert len(image_skyline._roi_visualizations) == 1
+    assert _scene_lines(image_skyline) == []
+
+
+def test_a_stroke_released_off_its_slice_still_ends(
+    image_skyline, rectangle, draw_stroke
+):
+    image_skyline.set_roi_drawing(True)
+    draw_stroke(
+        image_skyline.active_image,
+        rectangle,
+        window=image_skyline.window,
+        release=False,
+    )
+
+    _release_at(image_skyline, 0.99)
+
+    assert len(image_skyline._roi_visualizations) == 1
+    assert _scene_lines(image_skyline) == []
+
+
+def test_a_stroke_started_off_the_images_leaves_no_line(image_skyline):
+    image_skyline.set_roi_drawing(True)
+    window = image_skyline.window
+    x, y, width, height = window.screens[0].viewport.rect
+
+    for kind, fraction in (("pointer_down", 0.05), ("pointer_move", 0.1)):
+        window.renderer.dispatch_event(
+            PointerEvent(
+                type=kind,
+                x=x + fraction * width,
+                y=y + fraction * height,
+                button=1,
+                buttons=(1,),
+            )
+        )
+    assert len(_scene_lines(image_skyline)) == 1
+    _release_at(image_skyline, 0.1)
+
+    assert _scene_lines(image_skyline) == []
+    assert image_skyline._roi_visualizations == []
+
+
+def test_roi_drawing_off_during_ui_draw_defers_clearing_the_preview(
+    image_skyline,
+):
+    image_skyline.set_roi_drawing(True)
+    image_skyline._show_roi_preview(np.array([[0.0, 0, 0], [1, 0, 0], [1, 1, 0]]))
+    preview = image_skyline._roi_preview
+    scene = image_skyline.window.screens[0].scene.main_scene
+
+    image_skyline._is_drawing_ui = True
+    image_skyline.set_roi_drawing(False)
+    assert preview in scene.children
+    image_skyline._is_drawing_ui = False
+    image_skyline._flush_pending_scene_ops()
+
+    assert image_skyline._roi_preview is None
+    assert preview not in scene.children
+
+
+def test_removing_the_last_image_ends_roi_drawing(image_skyline):
+    image_skyline.set_roi_drawing(True)
+
+    image_skyline._remove_visualization(image_skyline.active_image)
+
+    assert image_skyline.roi_drawing is False
+    assert image_skyline.window.screens[0].controller.enabled is True
+
+
+def test_picked_voxel_syncs_to_the_same_world_point_in_other_images(
+    two_grids_skyline,
+):
+    _, identity, shifted = two_grids_skyline
+
+    _click(identity, (4, 6, 6))
+    assert identity._picked_voxel == (4, 6, 6)
+    assert shifted._picked_voxel == (1, 3, 4)
+    npt.assert_array_equal(shifted.picked_intensity, shifted.dwi[1, 3, 4])
+
+    _click(shifted, (2, 3, 3))
+    assert identity._picked_voxel == (6, 6, 4)
+    npt.assert_array_equal(identity.picked_intensity, identity.dwi[6, 6, 4])
+
+
+def test_picked_voxel_outside_another_image_clears_its_pick(two_grids_skyline):
+    _, identity, shifted = two_grids_skyline
+    _click(shifted, (2, 3, 3))
+    assert identity._picked_voxel == (6, 6, 4)
+
+    _click(shifted, (3, 3, 3))
+
+    assert shifted._picked_voxel == (3, 3, 3)
+    assert identity._picked_voxel is None
+    assert identity.picked_intensity is None
+
+
+@pytest.mark.parametrize("source_sync, target_sync", [(False, True), (True, False)])
+def test_picked_voxel_does_not_sync_when_either_view_has_sync_off(
+    two_grids_skyline, source_sync, target_sync
+):
+    _, identity, shifted = two_grids_skyline
+    identity._synchronize = source_sync
+    shifted._synchronize = target_sync
+
+    _click(identity, (4, 6, 6))
+
+    assert identity._picked_voxel == (4, 6, 6)
+    assert shifted._picked_voxel is None

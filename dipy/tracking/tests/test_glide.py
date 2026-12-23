@@ -84,7 +84,7 @@ def test_glide_uses_pam_shm_coeff():
 
 def test_glide_power_one_is_probabilistic():
     glide = _track(glide_tracking, min_power=1, max_power=1)
-    prob = _track(probabilistic_tracking)
+    prob = _track(probabilistic_tracking, backend="cpu")
     npt.assert_array_equal(glide.get_data(), prob.get_data())
 
 
